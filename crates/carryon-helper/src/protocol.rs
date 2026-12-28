@@ -1,7 +1,11 @@
 //! What the app and a helper say to each other. Each message is one
 //! [`crate::frame`]; file content travels beside it as plain bytes.
 
-use carryon_core::{path::ProjectKey, session::SessionId, sync::SessionState};
+use carryon_core::{
+    path::ProjectKey,
+    session::{SessionId, Tool},
+    sync::SessionState,
+};
 use serde::{Deserialize, Serialize};
 
 /// Goes up when the messages change, so the app can tell that a host's helper
@@ -12,7 +16,7 @@ pub const PROTOCOL: u32 = 3;
 /// has an older one that is worth updating. Comparing the files wouldn't do:
 /// they differ between machines that built them from the same source.
 /// `tests/build.rs` notices when this may have been forgotten.
-pub const BUILD: u32 = 3;
+pub const BUILD: u32 = 4;
 
 /// Part of what a helper prints when the app speaks another protocol. Every
 /// version has to print it, for the app to recognize.
@@ -54,6 +58,10 @@ pub enum Task {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Target {
+    /// Older helpers don't look at it. They find nothing for a Codex session,
+    /// as its vault folder is another one.
+    #[serde(default)]
+    pub tool: Tool,
     pub project: ProjectKey,
     pub session: SessionId,
 }
@@ -93,6 +101,9 @@ pub struct Place {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Listed {
+    /// Older helpers don't say. They only know Claude Code.
+    #[serde(default)]
+    pub tool: Tool,
     pub id: SessionId,
     /// `None` when it is outside the code folder, so it can't sync.
     pub project: Option<ProjectKey>,
@@ -107,8 +118,8 @@ pub struct Listed {
     /// Whether the project is in a Git repository: here, or where it was
     /// pushed from when it isn't here. `None` when that isn't known.
     pub in_git: Option<bool>,
-    /// Whether nobody opened it here, only `claude -p`. Older helpers don't
-    /// say.
+    /// Whether nobody opened it here, only `claude -p` or `codex exec`. Older
+    /// helpers don't say.
     #[serde(default)]
     pub automated: bool,
     /// The Git branch the session was last on. Older helpers don't say.

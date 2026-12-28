@@ -4,14 +4,14 @@ use std::{
     cmp::Ordering,
     collections::BTreeMap,
     fs::File,
-    io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom},
+    io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write},
 };
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
     Error, Result,
-    session::{LocalFile, LocalSession, SessionId, Staged, TRANSCRIPT, read_at},
+    session::{LocalFile, LocalSession, SessionId, Staged, TRANSCRIPT, Tool, read_at},
     transcript::is_conversation,
     vault::{FileEntry, Revision, VaultSession, hash, piece_len},
 };
@@ -29,8 +29,8 @@ pub enum SessionState {
     Diverged,
 }
 
-/// Whether Claude has the session open on this host. Claude would keep adding
-/// to a copy it no longer matches, so an open session is never replaced.
+/// Whether Claude or Codex has the session open on this host. It would keep
+/// adding to a copy it no longer matches, so an open session is never replaced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Activity {
     Open,
@@ -141,10 +141,6 @@ fn is_log(name: &str) -> bool {
     name.strip_suffix(".jsonl").is_some()
 }
 
-fn open(file: &LocalFile) -> Result<File> {
-    File::open(&file.path).map_err(Error::io(&file.path))
-}
-
 /// How much of a file can be pushed: a log's complete lines, or all of it.
 fn pushable_len(name: &str, file: &LocalFile, handle: &mut File) -> Result<u64> {
     if is_log(name) {
@@ -160,7 +156,7 @@ fn compare_file(
     entry: &FileEntry,
     vault: &VaultSession<'_>,
 ) -> Result<FileState> {
-    let mut handle = open(file)?;
+    let mut handle = file.open()?;
     let len = pushable_len(name, file, &mut handle)?;
     let vault_len: u64 = entry.pieces.iter().map(|piece| piece.len).sum();
     // A pull would drop a half-written line, so that has to match too.
@@ -373,8 +369,15 @@ impl<'a> Comparison<'a> {
 
     /// Settles a diverged session by keeping both: this host's copy becomes a
     /// new session, whose ID is returned, and the vault's takes its place.
+    /// Codex can't have a copy replaced by a different one, so there it is the
+    /// vault's that becomes the new session.
     pub fn keep_both(self, activity: Activity) -> Result<SessionId> {
         self.require(&[SessionState::Diverged])?;
+        if self.local.tool() == Tool::Codex {
+            let id = self.add_vaults_copy()?;
+            self.use_this_hosts()?;
+            return Ok(id);
+        }
         if activity == Activity::Open {
             return Err(Error::SessionOpen);
         }
@@ -383,8 +386,8 @@ impl<'a> Comparison<'a> {
             return Err(Error::SessionExists(copy.id().to_string()));
         }
         for (name, file) in transcript_last(&self.files) {
-            let staged = Staged::write(copy.path_of(name)?, |out| {
-                std::io::copy(&mut open(file)?, out)
+            let staged = Staged::write(copy.path_of(name, None)?, |out| {
+                std::io::copy(&mut file.open()?, out)
                     .map(drop)
                     .map_err(Error::io(&file.path))
             })?;
@@ -392,6 +395,35 @@ impl<'a> Comparison<'a> {
         }
         let id = copy.id().clone();
         self.replace_local(activity)?;
+        Ok(id)
+    }
+
+    /// Adds the vault's copy of a Codex session here under a new ID. Codex
+    /// goes by the ID inside the file, so it is changed there too. The vault
+    /// gets it as well: it is what knows which project here that is, as the
+    /// copy may only mention another host's folder.
+    fn add_vaults_copy(&self) -> Result<SessionId> {
+        let old = self.local.id().to_string();
+        let mut copy = self.local.with_id(SessionId::random());
+        let id = copy.id().clone();
+        let place = self.revision.place.as_deref();
+        let place = place.map(|place| place.replace(&old, &id.to_string()));
+        for (name, entry) in &self.revision.files {
+            let path = copy.path_of(name, place.as_deref())?;
+            let staged = Staged::write(path.clone(), |out| {
+                let mut renamed = Renamed::new(&old, &id, out);
+                for piece in &entry.pieces {
+                    let content = self.vault.read_piece(piece)?;
+                    renamed.add(&content).map_err(Error::io(name))?;
+                }
+                renamed.finish().map_err(Error::io(name))
+            })?;
+            staged.commit(None)?;
+            copy = copy.at(path);
+        }
+        let mut added = compare(&copy, self.vault.beside(&id))?;
+        added.in_git = self.revision.in_git;
+        added.push()?;
         Ok(id)
     }
 
@@ -413,6 +445,12 @@ impl<'a> Comparison<'a> {
             self.revision.clone()
         };
         revision.in_git = self.in_git.or(self.revision.in_git);
+        if let Some(transcript) = self.files.get(TRANSCRIPT)
+            && self.local.needs_another(transcript)?
+        {
+            return Err(Error::Fork);
+        }
+        revision.place = self.local.place().or(revision.place);
         let to_send: Vec<_> = self
             .files
             .iter()
@@ -428,7 +466,7 @@ impl<'a> Comparison<'a> {
         let mut done = 0;
         for (name, file) in to_send {
             let known = self.revision.files.get(name);
-            let mut handle = open(file)?;
+            let mut handle = file.open()?;
             let end = if only_local {
                 file.len
             } else {
@@ -453,7 +491,7 @@ impl<'a> Comparison<'a> {
             (self.progress)(done, total);
             revision.files.insert(name.clone(), entry);
             if name == TRANSCRIPT {
-                let about = file.about()?;
+                let about = self.local.about(file)?;
                 revision.title = about.title;
                 revision.branch = about.branch;
                 revision.modified = file.modified_seconds();
@@ -476,6 +514,12 @@ impl<'a> Comparison<'a> {
                     | FileState::Changed
             )
         });
+        // Codex keeps an index of each session, which it only ever adds to.
+        // Settings it added on opening are fine, but not other work.
+        let only_behind = [SessionState::UpdateAvailable, SessionState::OnlyInVault];
+        if self.local.tool() == Tool::Codex && !only_behind.contains(&self.state) {
+            return Err(Error::WouldMix);
+        }
         if loses_work {
             self.vault.save(&self.upload(true)?)?;
         }
@@ -495,7 +539,8 @@ impl<'a> Comparison<'a> {
         let mut done = 0;
         (self.progress)(done, total);
         for (name, entry) in to_bring {
-            let file = Staged::write(self.local.path_of(name)?, |out| {
+            let path = self.local.path_of(name, self.revision.place.as_deref())?;
+            let file = Staged::write(path, |out| {
                 for piece in &entry.pieces {
                     let content = self.vault.read_piece(piece)?;
                     out.write_all(&content).map_err(Error::io(name))?;
@@ -513,9 +558,73 @@ impl<'a> Comparison<'a> {
     }
 }
 
+/// Writes text with one session ID in place of another. They are as long, so
+/// everything stays where it was.
+struct Renamed<'a> {
+    old: &'a [u8],
+    new: String,
+    /// The end so far, where an ID may have started.
+    rest: Vec<u8>,
+    out: &'a mut dyn Write,
+}
+
+impl<'a> Renamed<'a> {
+    fn new(old: &'a str, new: &SessionId, out: &'a mut dyn Write) -> Self {
+        Self {
+            old: old.as_bytes(),
+            new: new.to_string(),
+            rest: Vec::new(),
+            out,
+        }
+    }
+
+    fn add(&mut self, content: &[u8]) -> std::io::Result<()> {
+        self.rest.extend_from_slice(content);
+        let len = self.old.len();
+        let mut at = 0;
+        while at + len <= self.rest.len() {
+            if self.rest[at..].starts_with(self.old) {
+                self.rest[at..at + len].copy_from_slice(self.new.as_bytes());
+                at += len;
+            } else {
+                at += 1;
+            }
+        }
+        let keep = self.rest.split_off(at);
+        self.out.write_all(&self.rest)?;
+        self.rest = keep;
+        Ok(())
+    }
+
+    fn finish(self) -> std::io::Result<()> {
+        self.out.write_all(&self.rest)
+    }
+}
+
 /// The transcript goes last: until it is in place, Claude sees the old
 /// session.
 fn transcript_last<T>(files: &BTreeMap<String, T>) -> impl Iterator<Item = (&String, &T)> {
     let others = files.iter().filter(|(name, _)| *name != TRANSCRIPT);
     others.chain(files.get_key_value(TRANSCRIPT))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_id_is_changed_wherever_the_text_is_split() {
+        let old = "0def2f6f-a8a3-7660-8118-7a4e36b843da";
+        let new = SessionId::random();
+        let text = format!("{old}0def{old}{old} x {old}0def2f6f");
+        let expected = text.replace(old, &new.to_string());
+        for at in 0..=text.len() {
+            let mut out = Vec::new();
+            let mut renamed = Renamed::new(old, &new, &mut out);
+            renamed.add(&text.as_bytes()[..at]).unwrap();
+            renamed.add(&text.as_bytes()[at..]).unwrap();
+            renamed.finish().unwrap();
+            assert_eq!(String::from_utf8(out).unwrap(), expected, "at {at}");
+        }
+    }
 }

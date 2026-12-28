@@ -10,7 +10,7 @@ use std::{cell::Cell, fs, io, path::PathBuf};
 use carryon_core::{
     Error, Result,
     path::ProjectKey,
-    session::{LocalSession, SessionId},
+    session::{LocalSession, SessionId, Tool},
     store::{FolderStore, Store},
     sync::{Activity, Comparison, SessionState, compare},
     vault::Vault,
@@ -57,17 +57,21 @@ impl Host {
     }
 
     fn say(&self, text: &str) {
-        let path = self.session().transcript();
+        let path = self.path(&format!("{ID}.jsonl"));
         let old = fs::read_to_string(&path).unwrap_or_default();
         fs::write(path, old + text).unwrap();
     }
 
     fn transcript(&self) -> String {
-        fs::read_to_string(self.session().transcript()).unwrap()
+        fs::read_to_string(self.path(&format!("{ID}.jsonl"))).unwrap()
     }
 
     fn compare<'a, S: Store>(&self, vault: &'a Vault<S>) -> Comparison<'a> {
-        compare(&self.session(), vault.session(&project(), &id())).unwrap()
+        compare(
+            &self.session(),
+            vault.session(Tool::Claude, &project(), &id()),
+        )
+        .unwrap()
     }
 
     fn state<S: Store>(&self, vault: &Vault<S>) -> SessionState {
@@ -139,7 +143,7 @@ fn a_session_goes_to_another_host_and_back() {
     s.wsl.pull(&s.vault);
     assert_eq!(s.wsl.transcript(), "one\ntwo\n");
     assert_eq!(s.wsl.state(&s.vault), SessionState::UpToDate);
-    assert_eq!(s.vault.sessions(&project()).unwrap(), [id()]);
+    assert_eq!(s.vault.sessions(Tool::Claude, &project()).unwrap(), [id()]);
 }
 
 #[test]
@@ -203,7 +207,7 @@ fn a_rewritten_transcript_is_diverged() {
     let s = setup();
     s.wsl.say("one\ntwo\n");
     s.wsl.push(&s.vault);
-    fs::write(s.wsl.session().transcript(), "ONE\ntwo\nthree\n").unwrap();
+    fs::write(s.wsl.path(&format!("{ID}.jsonl")), "ONE\ntwo\nthree\n").unwrap();
     assert_eq!(s.wsl.state(&s.vault), SessionState::Diverged);
 }
 
@@ -226,7 +230,7 @@ fn only_opening_a_session_changes_nothing() {
     assert_eq!(s.mac.state(&s.vault), SessionState::UpdateAvailable);
     s.mac.pull(&s.vault);
     assert_eq!(s.mac.transcript(), s.wsl.transcript());
-    let session = s.vault.session(&project(), &id());
+    let session = s.vault.session(Tool::Claude, &project(), &id());
     assert_eq!(session.saved().unwrap().len(), 1, "nothing is thrown away");
 }
 
@@ -276,7 +280,7 @@ fn the_side_not_chosen_can_be_found_again() {
         .use_the_vaults(Activity::Closed)
         .unwrap();
     assert_eq!(s.mac.transcript(), "start\nwsl\n");
-    let session = s.vault.session(&project(), &id());
+    let session = s.vault.session(Tool::Claude, &project(), &id());
     let saved = session.saved().unwrap();
     assert_eq!(saved.len(), 1);
     assert_ne!(
@@ -287,7 +291,7 @@ fn the_side_not_chosen_can_be_found_again() {
     let s = diverged();
     s.mac.compare(&s.vault).use_this_hosts().unwrap();
     assert_eq!(s.wsl.state(&s.vault), SessionState::Diverged);
-    let session = s.vault.session(&project(), &id());
+    let session = s.vault.session(Tool::Claude, &project(), &id());
     assert_eq!(session.revisions().unwrap(), [1, 2, 3]);
 }
 
@@ -313,7 +317,10 @@ fn choosing_this_host_keeps_what_only_grew_in_the_vault() {
 #[test]
 fn a_session_that_is_nowhere_is_an_error() {
     let s = setup();
-    let result = compare(&s.wsl.session(), s.vault.session(&project(), &id()));
+    let result = compare(
+        &s.wsl.session(),
+        s.vault.session(Tool::Claude, &project(), &id()),
+    );
     assert!(matches!(result, Err(Error::NoSession(_))));
 }
 
@@ -372,7 +379,7 @@ fn deletions_do_not_travel() {
     s.mac.pull(&s.vault);
     assert_eq!(s.mac.read(&log), "sub\n");
 
-    fs::remove_file(s.wsl.session().transcript()).unwrap();
+    fs::remove_file(s.wsl.path(&format!("{ID}.jsonl"))).unwrap();
     assert_eq!(s.wsl.state(&s.vault), SessionState::OnlyInVault);
 }
 
@@ -390,7 +397,7 @@ fn a_changed_small_file_follows_the_transcript() {
     s.mac.pull(&s.vault);
     assert_eq!(s.mac.read(&meta), "new");
     // The replaced one was not contained in the new one, so it was saved.
-    let session = s.vault.session(&project(), &id());
+    let session = s.vault.session(Tool::Claude, &project(), &id());
     assert_eq!(session.saved().unwrap().len(), 1);
 }
 
@@ -444,7 +451,11 @@ fn interrupt(
             left: Cell::new(operations + 2),
         })
         .unwrap();
-        let result = compare(&host.session(), flaky.session(&project(), &id())).and_then(&action);
+        let result = compare(
+            &host.session(),
+            flaky.session(Tool::Claude, &project(), &id()),
+        )
+        .and_then(&action);
         if result.is_ok() {
             return operations;
         }
@@ -499,7 +510,7 @@ fn a_damaged_vault_is_refused() {
     }
     let result = s.mac.compare(&s.vault).pull(Activity::Closed);
     assert!(matches!(result, Err(Error::BadVault(_))));
-    assert!(!s.mac.session().transcript().exists());
+    assert!(!s.mac.path(&format!("{ID}.jsonl")).exists());
 
     // A name that would land outside the session.
     let revision = session.join("revisions/00000001.json");

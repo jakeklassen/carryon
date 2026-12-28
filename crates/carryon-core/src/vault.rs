@@ -2,7 +2,8 @@
 //!
 //! ```text
 //! vault.json                          the format version
-//! projects/<root>/<path>/sessions/<session id>/
+//! projects/<root>/<path>/sessions/<session id>/    from Claude Code
+//! projects/<root>/<path>/codex/<session id>/       from Codex, the same inside
 //!   revisions/00000001.json           each push; the highest is current
 //!   saved/<hash>.json                 copies kept before being replaced
 //!   pieces/<hash>.zst                 compressed content
@@ -17,7 +18,12 @@ use std::{collections::BTreeMap, fmt::Write as _};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{Error, Result, path::ProjectKey, session::SessionId, store::Store};
+use crate::{
+    Error, Result,
+    path::ProjectKey,
+    session::{SessionId, Tool},
+    store::Store,
+};
 
 const FORMAT: u32 = 1;
 /// The most content one piece holds, and so the most kept in memory.
@@ -62,6 +68,10 @@ pub struct Revision {
     /// from before Carryon looked.
     #[serde(default)]
     pub(crate) branch: Option<String>,
+    /// Where Codex keeps its file, under `~/.codex/sessions`. `None` for
+    /// Claude Code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) place: Option<String>,
     pub(crate) files: BTreeMap<String, FileEntry>,
 }
 
@@ -117,10 +127,10 @@ impl<S: Store> Vault<S> {
         Ok(Self { store })
     }
 
-    pub fn session(&self, project: &ProjectKey, id: &SessionId) -> VaultSession<'_> {
+    pub fn session(&self, tool: Tool, project: &ProjectKey, id: &SessionId) -> VaultSession<'_> {
         VaultSession {
             store: &self.store,
-            prefix: format!("{}/sessions/{id}", project.vault_prefix()),
+            prefix: format!("{}/{}/{id}", project.vault_prefix(), folder(tool)),
         }
     }
 
@@ -135,11 +145,11 @@ impl<S: Store> Vault<S> {
         Ok(projects)
     }
 
-    /// The sessions saved for `project`.
-    pub fn sessions(&self, project: &ProjectKey) -> Result<Vec<SessionId>> {
+    /// The sessions of `tool` saved for `project`.
+    pub fn sessions(&self, tool: Tool, project: &ProjectKey) -> Result<Vec<SessionId>> {
         let names = self
             .store
-            .list(&format!("{}/sessions", project.vault_prefix()))?;
+            .list(&format!("{}/{}", project.vault_prefix(), folder(tool)))?;
         Ok(names
             .iter()
             .filter_map(|id| SessionId::new(id).ok())
@@ -147,7 +157,19 @@ impl<S: Store> Vault<S> {
     }
 }
 
-impl VaultSession<'_> {
+impl<'a> VaultSession<'a> {
+    /// Another session of the same project.
+    pub(crate) fn beside(&self, id: &SessionId) -> VaultSession<'a> {
+        let folder = self
+            .prefix
+            .rsplit_once('/')
+            .map_or("", |(folder, _)| folder);
+        VaultSession {
+            store: self.store,
+            prefix: format!("{folder}/{id}"),
+        }
+    }
+
     /// Every revision's number, oldest first.
     pub fn revisions(&self) -> Result<Vec<u64>> {
         let names = self.store.list(&format!("{}/revisions", self.prefix))?;
@@ -259,6 +281,14 @@ impl VaultSession<'_> {
 
     fn piece_key(&self, piece: &Piece) -> String {
         format!("{}/pieces/{}.zst", self.prefix, piece.hash)
+    }
+}
+
+/// Apart, so that a Carryon from before Codex doesn't take one for Claude's.
+fn folder(tool: Tool) -> &'static str {
+    match tool {
+        Tool::Claude => "sessions",
+        Tool::Codex => "codex",
     }
 }
 

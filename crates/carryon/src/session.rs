@@ -2,7 +2,10 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use carryon_core::{session::SessionId, sync::SessionState};
+use carryon_core::{
+    session::{SessionId, Tool},
+    sync::SessionState,
+};
 use carryon_helper::{Listed, OtherBranch, Task, protocol::Target};
 use gpui_kit::{
     IntoElement, SharedString, Styled as _,
@@ -13,12 +16,22 @@ use gpui_kit::{
 /// From Simple Icons (CC0), as is the colour.
 const CLAUDE_ICON: &[u8] = include_bytes!("../assets/claude.svg");
 const CLAUDE_COLOR: u32 = 0x00D9_7757;
+/// Also from Simple Icons, in the color of the text around it.
+const CODEX_ICON: &[u8] = include_bytes!("../assets/codex.svg");
 
-pub(crate) fn claude_icon() -> Icon {
-    Icon::default()
-        .data(CLAUDE_ICON)
-        .size_4()
-        .text_color(rgb(CLAUDE_COLOR))
+pub(crate) fn tool_icon(tool: Tool) -> Icon {
+    let icon = Icon::default().size_4();
+    match tool {
+        Tool::Claude => icon.data(CLAUDE_ICON).text_color(rgb(CLAUDE_COLOR)),
+        Tool::Codex => icon.data(CODEX_ICON),
+    }
+}
+
+pub(crate) fn tool_name(tool: Tool) -> &'static str {
+    match tool {
+        Tool::Claude => "Claude Code",
+        Tool::Codex => "Codex",
+    }
 }
 
 /// Copies the command that continues `session`, if it is there to continue.
@@ -27,7 +40,7 @@ pub(crate) fn copy_command(session: &Listed, windows: bool) -> Option<impl IntoE
     if session.state == SessionState::Diverged {
         return None;
     }
-    let command = resume_command(session.path.as_deref()?, &session.id, windows);
+    let command = resume_command(session.tool, session.path.as_deref()?, &session.id, windows);
     Some(
         Clipboard::new(SharedString::from(format!("resume-{}", session.id)))
             .with_size(Size::Medium)
@@ -86,11 +99,21 @@ const SETTLE: [Action; 3] = [
     },
 ];
 
+/// For Codex, which would mix a replaced copy up with the old one.
+const SETTLE_CODEX: [Action; 2] = [
+    Action {
+        explanation: "This host keeps its own copy, and the vault's becomes a new session here",
+        ..SETTLE[0]
+    },
+    SETTLE[1],
+];
+
 /// What settles a session that has new work in more than one place, on a
 /// machine with `session`.
 pub(crate) fn ways_to_settle(session: &Listed) -> &'static [Action] {
     match session.state {
         SessionState::OnlyHere | SessionState::ChangesToPush => &[SAVE],
+        SessionState::Diverged if session.tool == Tool::Codex => &SETTLE_CODEX,
         SessionState::Diverged => &SETTLE,
         SessionState::OnlyInVault | SessionState::UpdateAvailable | SessionState::UpToDate => &[],
     }
@@ -112,13 +135,19 @@ pub(crate) fn branch_warning(branches: &OtherBranch) -> String {
 }
 
 /// For a POSIX shell, or for PowerShell.
-fn resume_command(path: &str, id: &SessionId, windows: bool) -> String {
-    if windows {
-        format!("cd '{}'; claude --resume {id}", path.replace('\'', "''"))
+fn resume_command(tool: Tool, path: &str, id: &SessionId, windows: bool) -> String {
+    let (path, then) = if windows {
+        (path.replace('\'', "''"), ";")
     } else {
-        let path = path.replace('\'', r"'\''");
-        format!("cd '{path}' && claude --resume {id}")
-    }
+        (path.replace('\'', r"'\''"), " &&")
+    };
+    let resume = match tool {
+        Tool::Claude => format!("claude --resume {id}"),
+        // It may have come from another kind of host, whose folder Codex would
+        // refuse, so say which to use.
+        Tool::Codex => format!("codex resume -C '{path}' {id}"),
+    };
+    format!("cd '{path}'{then} {resume}")
 }
 
 pub(crate) fn now() -> u64 {
@@ -154,13 +183,43 @@ mod tests {
     fn a_quote_in_a_path_stays_in_the_path() {
         let id = SessionId::new("0b5e3c0e-7a51-4a55-9d3b-0f6c1f3d2a10").unwrap();
         assert_eq!(
-            resume_command("/a/it's", &id, false),
+            resume_command(Tool::Claude, "/a/it's", &id, false),
             format!(r"cd '/a/it'\''s' && claude --resume {id}")
         );
         assert_eq!(
-            resume_command(r"D:\it's", &id, true),
+            resume_command(Tool::Claude, r"D:\it's", &id, true),
             format!(r"cd 'D:\it''s'; claude --resume {id}")
         );
+        assert_eq!(
+            resume_command(Tool::Codex, "/a/b", &id, false),
+            format!("cd '/a/b' && codex resume -C '/a/b' {id}")
+        );
+    }
+
+    #[test]
+    fn a_codex_conflict_is_never_settled_by_replacing() {
+        let ways = |tool| {
+            let session = Listed {
+                tool,
+                id: SessionId::new("0b5e3c0e-7a51-4a55-9d3b-0f6c1f3d2a10").unwrap(),
+                project: None,
+                path: None,
+                title: None,
+                modified: 0,
+                size: 1,
+                in_git: None,
+                automated: false,
+                branch: None,
+                other_branch: None,
+                state: SessionState::Diverged,
+            };
+            ways_to_settle(&session)
+                .iter()
+                .map(|way| way.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ways(Tool::Claude), ["keep-both", "use-hosts", "use-vaults"]);
+        assert_eq!(ways(Tool::Codex), ["keep-both", "use-hosts"]);
     }
 
     #[test]

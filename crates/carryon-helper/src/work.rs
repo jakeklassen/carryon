@@ -9,11 +9,12 @@ use std::{
 
 use carryon_core::{
     Error, Result,
-    claude::{ClaudeHome, FoundSession},
+    claude::ClaudeHome,
+    codex::CodexHome,
     path::{PathStyle, ProjectKey, Roots, claude_folder},
-    session::SessionId,
+    session::{FoundSession, LocalSession, SessionId, Tool},
     store::{FolderStore, Store},
-    sync::{Comparison, Progress, SessionState, compare},
+    sync::{Activity, Comparison, Progress, SessionState, compare},
     vault::Vault,
 };
 
@@ -22,6 +23,37 @@ use crate::{
     protocol::{Answer, Job, Listed, Message, OtherBranch, Place, Target, Task},
     remote_store::{RemoteStore, answer},
 };
+
+/// Where each program keeps its sessions.
+pub struct Homes {
+    pub claude: ClaudeHome,
+    pub codex: CodexHome,
+}
+
+impl Homes {
+    /// Those of this user.
+    pub fn find() -> Option<Self> {
+        Some(Self {
+            claude: ClaudeHome::find()?,
+            codex: CodexHome::find()?,
+        })
+    }
+
+    fn activity(&self, target: &Target) -> Result<Activity> {
+        match target.tool {
+            Tool::Claude => self.claude.activity(&target.session),
+            Tool::Codex => self.codex.activity(&target.session),
+        }
+    }
+
+    /// The session `id` of the project at `path`.
+    fn session(&self, tool: Tool, path: &str, id: &SessionId) -> Result<LocalSession> {
+        match tool {
+            Tool::Claude => self.claude.session(path, id.clone()),
+            Tool::Codex => self.codex.session(id.clone()),
+        }
+    }
+}
 
 /// The name of the one root there is for now.
 const CODE: &str = "code";
@@ -53,9 +85,9 @@ pub fn serve(mut input: impl Read, mut output: impl Write) -> io::Result<()> {
                     let _ = store.tell(&Message::Progress { done, total });
                 }
             };
-            let result = match ClaudeHome::find() {
-                Some(claude) => {
-                    run(&claude, &code, &task, &store, &progress).map_err(|e| e.to_string())
+            let result = match Homes::find() {
+                Some(homes) => {
+                    run(&homes, &code, &task, &store, &progress).map_err(|e| e.to_string())
                 }
                 None => Err("this user has no home folder".into()),
             };
@@ -73,16 +105,16 @@ pub fn expand(path: &str) -> PathBuf {
     }
 }
 
-/// Does `task` for the sessions in `claude`, with the vault in `store`.
+/// Does `task` for the sessions in `homes`, with the vault in `store`.
 pub fn run(
-    claude: &ClaudeHome,
+    homes: &Homes,
     code: &str,
     task: &Task,
     store: &dyn Store,
     progress: Progress<'_>,
 ) -> Result<Answer> {
     let host = Host {
-        claude,
+        homes,
         roots: Roots {
             style: PathStyle::HERE,
             roots: vec![(CODE.into(), expand(code).display().to_string())],
@@ -101,12 +133,12 @@ pub fn run(
             Ok(Answer::Synced)
         }
         Task::Pull(target) => {
-            let activity = host.claude.activity(&target.session)?;
+            let activity = host.homes.activity(target)?;
             host.compare(target)?.pull(activity)?;
             Ok(Answer::Synced)
         }
         Task::UseTheVaults(target) => {
-            let activity = host.claude.activity(&target.session)?;
+            let activity = host.homes.activity(target)?;
             host.compare(target)?.use_the_vaults(activity)?;
             Ok(Answer::Synced)
         }
@@ -121,15 +153,18 @@ pub fn run(
             }))
         }
         Task::KeepBoth(target) => {
-            let activity = host.claude.activity(&target.session)?;
+            let activity = host.homes.activity(target)?;
             let copy = host.compare(target)?.keep_both(activity)?;
             Ok(Answer::KeptBoth(copy))
         }
     }
 }
 
+/// What is in the vault.
+type Saved = BTreeMap<(Tool, ProjectKey), BTreeSet<SessionId>>;
+
 struct Host<'a> {
-    claude: &'a ClaudeHome,
+    homes: &'a Homes,
     roots: Roots,
     vault: Vault<&'a dyn Store>,
     progress: Progress<'a>,
@@ -137,10 +172,12 @@ struct Host<'a> {
 
 impl Host<'_> {
     fn compare(&self, target: &Target) -> Result<Comparison<'_>> {
-        let saved = self.vault.session(&target.project, &target.session);
+        let saved = self
+            .vault
+            .session(target.tool, &target.project, &target.session);
         let path = self.roots.path_of(&target.project);
         let path = path.unwrap_or_else(|| target.project.to_string());
-        // Claude couldn't continue a session whose project isn't here.
+        // Neither program could continue a session whose project isn't here.
         if !Path::new(&path).is_dir() {
             let (_, revision) = saved.current()?;
             return Err(Error::NoProjectFolder {
@@ -148,7 +185,7 @@ impl Host<'_> {
                 in_git: revision.in_git(),
             });
         }
-        let local = self.claude.session(&path, target.session.clone())?;
+        let local = self.homes.session(target.tool, &path, &target.session)?;
         Ok(compare(&local, saved)?
             .in_git(self.in_git(&path))
             .reporting(self.progress))
@@ -207,42 +244,54 @@ impl Host<'_> {
 
     /// Where a session's project is, when its transcript doesn't say. One that
     /// was pulled mentions only other hosts' paths until it is continued here.
-    fn path_from_vault(
-        &self,
-        found: &FoundSession,
-        saved: &BTreeMap<ProjectKey, BTreeSet<SessionId>>,
-    ) -> Option<String> {
+    fn path_from_vault(&self, found: &FoundSession, saved: &Saved) -> Option<String> {
         saved
             .iter()
-            .filter(|(_, ids)| ids.contains(&found.id))
-            .filter_map(|(project, _)| self.roots.path_of(project))
-            .find(|path| claude_folder(path).is_ok_and(|name| name == found.folder))
+            .filter(|((tool, _), ids)| *tool == found.tool && ids.contains(&found.id))
+            .filter_map(|((_, project), _)| self.roots.path_of(project))
+            .find(|path| {
+                found.tool == Tool::Codex
+                    || claude_folder(path).is_ok_and(|name| name == found.folder)
+            })
+    }
+
+    /// Where a session's project is here. Claude keeps sessions by project.
+    /// One of Codex's can be used in several folders, so once it is saved for
+    /// one project it stays with that one, on every host.
+    fn path_of(&self, found: &FoundSession, saved: &Saved) -> Option<String> {
+        let from_vault = || self.path_from_vault(found, saved);
+        match found.tool {
+            Tool::Claude => found.path.clone().or_else(from_vault),
+            Tool::Codex => from_vault().or_else(|| found.path.clone()),
+        }
     }
 
     fn list(&self) -> Result<Vec<Listed>> {
-        let mut saved: BTreeMap<ProjectKey, BTreeSet<SessionId>> = BTreeMap::new();
+        let mut saved = Saved::new();
         for project in self.vault.projects()? {
-            let sessions = self.vault.sessions(&project)?.into_iter().collect();
-            saved.insert(project, sessions);
+            for tool in [Tool::Claude, Tool::Codex] {
+                let sessions = self.vault.sessions(tool, &project)?;
+                saved.insert((tool, project.clone()), sessions.into_iter().collect());
+            }
         }
         let mut listed = Vec::new();
-        for found in self.claude.sessions()? {
-            let path = found
-                .path
-                .clone()
-                .or_else(|| self.path_from_vault(&found, &saved));
+        let mut all = self.homes.claude.sessions()?;
+        all.extend(self.homes.codex.sessions()?);
+        for found in all {
+            let path = self.path_of(&found, &saved);
             let project = path.as_ref().and_then(|path| self.roots.project_at(path));
             let mut state = SessionState::OnlyHere;
             let mut branch = found.branch.clone();
             let mut saved_too = false;
             // Only a session that is in both places takes reading to compare.
             if let Some(project) = &project
-                && let Some(ids) = saved.get_mut(project)
+                && let Some(ids) = saved.get_mut(&(found.tool, project.clone()))
                 && ids.remove(&found.id)
             {
                 let path = path.as_deref().unwrap_or_default();
-                let local = self.claude.session(path, found.id.clone())?;
-                let comparison = compare(&local, self.vault.session(project, &found.id))?;
+                let local = self.homes.session(found.tool, path, &found.id)?;
+                let comparison =
+                    compare(&local, self.vault.session(found.tool, project, &found.id))?;
                 state = comparison.state();
                 saved_too = true;
                 if matches!(
@@ -259,6 +308,7 @@ impl Host<'_> {
                 .filter(|_| saved_too)
                 .and_then(|path| self.other_branch(path, branch.as_deref()));
             listed.push(Listed {
+                tool: found.tool,
                 id: found.id,
                 project,
                 path,
@@ -272,18 +322,19 @@ impl Host<'_> {
                 state,
             });
         }
-        for (project, ids) in saved {
+        for ((tool, project), ids) in saved {
             let here = |project| {
                 let path = self.roots.path_of(project)?;
                 Path::new(&path).is_dir().then(|| self.in_git(&path))
             };
             for id in ids {
-                let (number, revision) = self.vault.session(&project, &id).current()?;
+                let (number, revision) = self.vault.session(tool, &project, &id).current()?;
                 // Its first push was interrupted, so there is nothing to have.
                 if number == 0 {
                     continue;
                 }
                 listed.push(Listed {
+                    tool,
                     id,
                     project: Some(project.clone()),
                     path: None,

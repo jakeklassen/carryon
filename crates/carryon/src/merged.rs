@@ -1,12 +1,17 @@
 //! One list out of every machine's: each session once, with where it is.
 
-use carryon_core::{path::ProjectKey, session::SessionId, sync::SessionState};
+use carryon_core::{
+    path::ProjectKey,
+    session::{SessionId, Tool},
+    sync::SessionState,
+};
 use carryon_helper::Listed;
 use carryon_hosts::Connection;
 
 /// A session, wherever it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Merged {
+    pub tool: Tool,
     pub id: SessionId,
     /// `None` when it is outside the code folder, so it can't move.
     pub project: Option<ProjectKey>,
@@ -75,12 +80,13 @@ impl Merged {
     }
 
     /// Whether it has every word of `search`, which is in lower case, in its
-    /// title, project or branch.
+    /// title, project, branch or program.
     pub(crate) fn matches(&self, search: &str) -> bool {
         let project = self.project.as_ref().map_or("", |project| project.path());
         let branch = self.latest.branch.as_deref().unwrap_or_default();
         let title = crate::session::display_title(&self.latest);
-        let text = format!("{title}\n{project}\n{branch}").to_lowercase();
+        let tool = crate::session::tool_name(self.tool);
+        let text = format!("{title}\n{project}\n{branch}\n{tool}").to_lowercase();
         search.split_whitespace().all(|word| text.contains(word))
     }
 }
@@ -93,9 +99,10 @@ pub(crate) fn merge<'a>(
     let mut places = std::collections::HashMap::new();
     for (on, listed) in lists {
         for session in listed {
-            let key = (session.id.clone(), session.project.clone());
+            let key = (session.tool, session.id.clone(), session.project.clone());
             let at = *places.entry(key).or_insert_with(|| {
                 all.push(Merged {
+                    tool: session.tool,
                     id: session.id.clone(),
                     project: session.project.clone(),
                     latest: session.clone(),
@@ -129,6 +136,7 @@ mod tests {
 
     fn listed(state: SessionState, modified: u64) -> Listed {
         Listed {
+            tool: Tool::Claude,
             id: SessionId::new("0b5e3c0e-7a51-4a55-9d3b-0f6c1f3d2a10").unwrap(),
             project: Some(ProjectKey::new("code", "shop").unwrap()),
             path: None,
@@ -188,7 +196,7 @@ mod tests {
     #[test]
     fn a_search_looks_at_the_title_project_and_branch() {
         let session = one(&[("wsl", SessionState::OnlyHere, 5)]);
-        for search in ["", "order", "totals shop", "42"] {
+        for search in ["", "order", "totals shop", "42", "claude"] {
             assert!(session.matches(search), "{search}");
         }
         assert!(!session.matches("order refunds"));

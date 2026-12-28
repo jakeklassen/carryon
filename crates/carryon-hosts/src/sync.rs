@@ -10,7 +10,6 @@ use std::{
 };
 
 use carryon_core::{
-    claude::ClaudeHome,
     store::{FolderStore, Store},
     sync::Progress,
 };
@@ -76,9 +75,9 @@ fn run_with(
 ) -> Result<Answer, SyncError> {
     let code = host.code.clone();
     if host.connection == Connection::ThisMachine {
-        let claude = ClaudeHome::find()
+        let homes = work::Homes::find()
             .ok_or_else(|| SyncError::Failed("this user has no home folder".into()))?;
-        return work::run(&claude, &code, &task, store, progress)
+        return work::run(&homes, &code, &task, store, progress)
             .map_err(|e| SyncError::Failed(e.to_string()));
     }
     let (helper, mut input, mut output) = Helper::start(

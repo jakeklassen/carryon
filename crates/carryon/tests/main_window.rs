@@ -21,7 +21,7 @@ use carryon::{
 };
 use carryon_core::{
     path::ProjectKey,
-    session::SessionId,
+    session::{SessionId, Tool},
     sync::{Progress, SessionState},
 };
 use carryon_helper::{
@@ -200,6 +200,7 @@ const AUTOMATED_SAVED: &str = "0b5e3c0e-7a51-4a55-9d3b-0f6c1f3d2a13";
 
 fn listed(id: &str, state: SessionState) -> Listed {
     Listed {
+        tool: Tool::Claude,
         id: SessionId::new(id).unwrap(),
         project: Some(ProjectKey::new("code", "app").unwrap()),
         path: Some("/home/you/code/app".into()),
@@ -478,6 +479,7 @@ async fn a_conflict_is_settled_where_it_is(cx: &mut TestAppContext) {
     });
     opened.click_id(cx, format!("keep-both-mini-{DIVERGED}"));
     let target = Target {
+        tool: Tool::Claude,
         project: ProjectKey::new("code", "app").unwrap(),
         session: SessionId::new(DIVERGED).unwrap(),
     };
@@ -552,6 +554,7 @@ async fn a_session_is_found_and_sent_from_one_list(cx: &mut TestAppContext) {
     assert!(opened.machines.done.lock().unwrap().is_empty());
     opened.click_id(cx, format!("send-desk-{HERE}"));
     let target = Target {
+        tool: Tool::Claude,
         project: ProjectKey::new("code", "app").unwrap(),
         session: SessionId::new(HERE).unwrap(),
     };

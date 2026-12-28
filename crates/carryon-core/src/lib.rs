@@ -5,8 +5,10 @@
 //! `docs/DESIGN.md`.
 
 pub mod claude;
+pub mod codex;
 mod error;
 pub mod path;
+mod rollout;
 pub mod session;
 pub mod store;
 pub mod sync;

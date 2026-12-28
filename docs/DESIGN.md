@@ -1,6 +1,6 @@
 # Carryon: design
 
-Carryon is a desktop app that saves Claude Code sessions to a place you choose
+Carryon is a desktop app that saves Claude Code and Codex sessions to a place you choose
 and lets you continue them on any of your machines. Think Steam Cloud saves,
 for sessions.
 
@@ -9,7 +9,7 @@ bring it back.
 
 ## Words used here
 
-- **Host**: somewhere Claude runs. One of: this machine, a WSL distro, or a
+- **Host**: somewhere Claude or Codex runs. One of: this machine, a WSL distro, or a
   machine reached over SSH.
 - **Vault**: the save location. A folder on a machine at first, S3 later.
 - **Push / pull**: copy a session from a host to the vault / from the vault to
@@ -268,4 +268,34 @@ yet, only the Linux helpers, which are built once and go in every app.
 - **Automatic push** after each turn, using a Claude Code hook. The transcript can
   lag slightly behind the hook, so the push waits for the file to settle. Pull
   stays manual.
-- A Linux app, S3 with encryption, and Codex.
+- A Linux app, and S3 with encryption.
+- **Codex forks and subagents**: see [Codex](#codex).
+
+## Codex
+
+Tested with Codex 0.180, made-up sessions and a fake model. Everything above
+holds for Codex too, except:
+
+- **Where a session is.** One file in `~/.codex/sessions`, filed by the day it
+  started: `2026/01/02/rollout-<time>-<id>.jsonl`. The vault notes that place,
+  and a pull uses it again. Codex finds the file by itself, so its databases
+  aren't copied.
+- **Which project it is for.** Only the lines inside say, and the folder can
+  change along the way, so the last one counts. It may be another host's: once a
+  session is in the vault, the project it was saved for decides.
+- **Compression.** Codex compresses a session's file after a week. Carryon
+  compares the content, and a pull puts a plain file in its place.
+- **Whether it is open.** Codex holds a lock on
+  `~/.codex/thread-writer-locks/<id>.lock`.
+- **Resuming.** Codex refuses the folder of another kind of host, so the command
+  says which to use: `codex resume -C <folder> <id>`.
+- **Conflicts.** Codex keeps an index of each session that it only adds to. A
+  copy replaced by one with other work shows a mix of both, so Carryon never
+  does that: there is no "Use vault's", and "Keep both" adds the vault's copy as
+  a new session, with a new ID inside the file as well. Replacing a copy that
+  was only opened is fine.
+
+Left out for now: a fork, whose start stays in the session it was forked from,
+can't be saved. Subagents, which are sessions of their own, aren't listed or
+copied. The session's name in Codex doesn't travel. Codex notes the Git branch
+only when a session starts, so there is no branch warning.

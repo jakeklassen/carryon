@@ -2,10 +2,14 @@
 //! or `ssh:<name>`:
 //! `cargo run -p carryon-hosts --example sync -- wsl:Ubuntu ~/code ssh:mini ~/carryon-vault list`.
 //! `push` and `pull` take a project, such as `games/chess`, and a session ID.
+//! They and `keep-both` are for Codex when `codex` comes last.
 
 use std::time::Instant;
 
-use carryon_core::{path::ProjectKey, session::SessionId};
+use carryon_core::{
+    path::ProjectKey,
+    session::{SessionId, Tool},
+};
 use carryon_helper::{Answer, Task, protocol::Target};
 use carryon_hosts::{Connection, Host, VaultPlace, sync};
 
@@ -33,6 +37,11 @@ fn main() {
         path: path.clone(),
     };
     let target = || Target {
+        tool: if target.last().is_some_and(|last| last == "codex") {
+            Tool::Codex
+        } else {
+            Tool::Claude
+        },
         project: ProjectKey::new("code", &target[0]).expect("a project"),
         session: SessionId::new(&target[1]).expect("a session ID"),
     };
@@ -40,6 +49,7 @@ fn main() {
         "list" => Task::List,
         "push" => Task::Push(target()),
         "pull" => Task::Pull(target()),
+        "keep-both" => Task::KeepBoth(target()),
         other => panic!("not a task: {other}"),
     };
     let start = Instant::now();
@@ -49,7 +59,8 @@ fn main() {
             for session in sessions {
                 let project = session.project.map(|project| project.to_string());
                 println!(
-                    "  {} {:?} {} {} {}",
+                    "  {:?} {} {:?} {} {} {}",
+                    session.tool,
                     session.id,
                     session.state,
                     project.as_deref().unwrap_or("outside the code folder"),

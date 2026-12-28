@@ -1,6 +1,6 @@
 # Carryon
 
-Saves Claude Code sessions to a place you choose, and lets you continue them on
+Saves Claude Code and Codex sessions to a place you choose, and lets you continue them on
 any of your machines. Early work: nothing is saved or moved until you say so.
 
 - [docs/DESIGN.md](docs/DESIGN.md): how it works and why.

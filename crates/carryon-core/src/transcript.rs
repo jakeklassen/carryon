@@ -145,10 +145,15 @@ pub fn first_prompt(start: impl BufRead) -> Option<String> {
             if text.trim_start().starts_with('<') {
                 return None;
             }
-            let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            let short: String = words.chars().take(PROMPT_CHARS).collect();
-            (!short.is_empty()).then_some(short)
+            one_line(&text)
         })
+}
+
+/// The start of a prompt, on one line. `None` when there is nothing in it.
+pub(crate) fn one_line(text: &str) -> Option<String> {
+    let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let short: String = words.chars().take(PROMPT_CHARS).collect();
+    (!short.is_empty()).then_some(short)
 }
 
 #[derive(Deserialize)]
@@ -159,11 +164,18 @@ struct Record {
     uuid: Option<IgnoredAny>,
     #[serde(default)]
     is_meta: bool,
+    /// Only Codex has this.
+    payload: Option<Payload>,
+}
+
+#[derive(Deserialize)]
+struct Payload {
+    r#type: Option<String>,
 }
 
 /// Whether a line is part of the conversation. Claude also adds lines just for
-/// opening a session: costs, settings, the title again. Those alone aren't
-/// worth moving, or asking the user about. A line this doesn't recognize
+/// opening a session: costs, settings, the title again. Codex adds its
+/// settings. Those alone aren't worth moving, or asking the user about. A line this doesn't recognize
 /// counts as conversation.
 pub(crate) fn is_conversation(line: &[u8]) -> bool {
     if line.is_empty() {
@@ -172,6 +184,10 @@ pub(crate) fn is_conversation(line: &[u8]) -> bool {
     let Ok(record) = serde_json::from_slice::<Record>(line) else {
         return true;
     };
+    if let Some(payload) = record.payload {
+        return record.r#type != "world_state"
+            && payload.r#type.as_deref() != Some("thread_settings_applied");
+    }
     // What is said is linked together by these.
     if record.uuid.is_none() {
         return false;
@@ -243,6 +259,8 @@ mod tests {
             r#"{"type":"system","subtype":"local_command","uuid":"1"}"#,
             r#"{"type":"user","isMeta":true,"uuid":"1"}"#,
             r#"{"type":"attachment","uuid":"1"}"#,
+            r#"{"type":"event_msg","payload":{"type":"thread_settings_applied"}}"#,
+            r#"{"type":"world_state","payload":{"full":false}}"#,
         ] {
             assert!(!is_conversation(line.as_bytes()), "{line}");
         }
@@ -251,6 +269,8 @@ mod tests {
             r#"{"type":"assistant","uuid":"1"}"#,
             r#"{"type":"system","subtype":"compact_boundary","uuid":"1"}"#,
             r#"{"type":"something-new","uuid":"1"}"#,
+            r#"{"type":"response_item","payload":{"type":"message"}}"#,
+            r#"{"type":"compacted","payload":{}}"#,
             r#"{"unknown":1}"#,
             r#"{"cut of"#,
         ] {

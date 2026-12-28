@@ -7,7 +7,11 @@ use std::{
     time::Duration,
 };
 
-use carryon_core::{path::ProjectKey, session::SessionId, sync::SessionState};
+use carryon_core::{
+    path::ProjectKey,
+    session::{SessionId, Tool},
+    sync::SessionState,
+};
 use carryon_helper::{
     Answer, Listed, OtherBranch, Task,
     protocol::{Place, Target},
@@ -35,7 +39,7 @@ use crate::{
     backend::Backend,
     merged::{Merged, Newest, merge},
     session::{
-        Action, ago, branch_warning, claude_icon, copy_command, display_title, now, size,
+        Action, ago, branch_warning, copy_command, display_title, now, size, tool_icon, tool_name,
         ways_to_settle,
     },
     ui::{field, note_text, status_line, title},
@@ -347,6 +351,7 @@ impl Sessions {
             save_from,
             send_to,
             target: Target {
+                tool: session.tool,
                 project,
                 session: session.id.clone(),
             },
@@ -391,6 +396,7 @@ impl Sessions {
                 match run(from, Task::Push(job.target.clone())).await {
                     Ok(_) => saved = true,
                     Err(e) => {
+                        let e = explain(&e, job.target.tool);
                         let text = format!("Couldn't save “{name}” from {place}: {e}.");
                         outcome = Some((text, false));
                     }
@@ -399,7 +405,9 @@ impl Sessions {
             if let (Some(to), None) = (job.send_to, &outcome) {
                 let place = place_name(&to.connection).to_string();
                 say(format!("Sending to {place}…"));
-                outcome = Some(match run(to, Task::Pull(job.target)).await {
+                let tool = job.target.tool;
+                let sent = run(to, Task::Pull(job.target)).await;
+                outcome = Some(match sent.map_err(|e| explain(&e, tool)) {
                     Ok(_) => (
                         format!("“{name}” is ready to continue on {place}.{}", job.advice),
                         true,
@@ -466,6 +474,7 @@ impl Sessions {
         let name = display_title(&session.latest);
         let place = place_name(on).to_string();
         let task = (action.task)(Target {
+            tool: session.tool,
             project,
             session: session.id.clone(),
         });
@@ -545,7 +554,7 @@ impl Sessions {
                 .label(label)
                 .small()
                 .ghost()
-                .tooltip("Run by a script with claude -p, and not saved to the vault")
+                .tooltip("Run by a script with claude -p or codex exec, and not saved to the vault")
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.show_automated = !this.show_automated;
                     this.arrange(cx);
@@ -620,11 +629,12 @@ impl Sessions {
         };
         let (places, saved, color) = whereabouts(session, cx);
         let size = size(session.latest.size);
-        let about = format!("{places}{saved}. {project}, {size}, {when}");
+        let tool = tool_name(session.tool);
+        let about = format!("{places}{saved}. {tool}, {project}, {size}, {when}");
         line.id(SharedString::from(format!("session-{}", session.id)))
             .aria_label(format!("{name}: {about}"))
             .test_support()
-            .child(claude_icon())
+            .child(tool_icon(session.tool))
             .child(
                 div()
                     .flex_1()
@@ -951,6 +961,17 @@ impl Sessions {
             )
             .vertical_scrollbar(&self.scroll)
             .into_any_element()
+    }
+}
+
+/// Why something failed. A helper from before Codex looks for its sessions
+/// among Claude's, and says there is no such one.
+fn explain(error: &SyncError, tool: Tool) -> String {
+    let text = error.to_string();
+    if tool == Tool::Codex && text.contains("neither here nor in the vault") {
+        "its helper is too old for Codex sessions. Open it under Hosts to update it".into()
+    } else {
+        text
     }
 }
 

@@ -7,12 +7,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use crate::{
     Error, Result,
     path::claude_folder,
-    session::{LocalSession, SessionId},
+    session::{FoundSession, LocalSession, SessionId, TRANSCRIPT, Tool},
     sync::Activity,
     transcript,
 };
@@ -24,27 +24,6 @@ const PATH_WITHIN: u64 = 16 * 1024 * 1024;
 #[derive(Debug, Clone)]
 pub struct ClaudeHome {
     folder: PathBuf,
-}
-
-/// A session on this host.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FoundSession {
-    pub id: SessionId,
-    /// The name of the folder it is in, which Claude makes from the project's
-    /// path.
-    pub folder: String,
-    /// The project's path here, when a transcript mentions it.
-    pub path: Option<String>,
-    /// Or else what it was first asked.
-    pub title: Option<String>,
-    /// Whether nobody opened it, only `claude -p`.
-    pub automated: bool,
-    /// The Git branch it was last on.
-    pub branch: Option<String>,
-    /// When its transcript last changed, in seconds since 1970.
-    pub modified: u64,
-    /// Subagent logs and tool results included.
-    pub len: u64,
 }
 
 /// What Claude writes about each running session.
@@ -90,7 +69,7 @@ impl ClaudeHome {
                 if path.is_none() {
                     path = project_path(&transcript, &folder)?;
                 }
-                found.extend(describe(&LocalSession::new(&folder, id))?);
+                found.extend(describe(&folder, id)?);
             }
             for session in &mut found[first..] {
                 session.path.clone_from(&path);
@@ -119,7 +98,7 @@ impl ClaudeHome {
 }
 
 /// What is directly inside `folder`. Nothing when it doesn't exist.
-fn entries(folder: &Path) -> Result<Vec<PathBuf>> {
+pub(crate) fn entries(folder: &Path) -> Result<Vec<PathBuf>> {
     let entries = match fs::read_dir(folder) {
         Ok(entries) => entries,
         Err(e)
@@ -151,16 +130,16 @@ fn project_path(transcript: &Path, folder: &Path) -> Result<Option<String>> {
 }
 
 /// `None` when the session has just been deleted.
-fn describe(session: &LocalSession) -> Result<Option<FoundSession>> {
-    let files = session.files()?;
-    let path = session.transcript();
-    let folder = path.parent().and_then(Path::file_name).unwrap_or_default();
-    let Some(transcript) = files.values().find(|file| file.path == path) else {
+fn describe(folder: &Path, id: SessionId) -> Result<Option<FoundSession>> {
+    let files = LocalSession::new(folder, id.clone()).files()?;
+    let folder = folder.file_name().unwrap_or_default();
+    let Some(transcript) = files.get(TRANSCRIPT) else {
         return Ok(None);
     };
     let about = transcript.about()?;
     Ok(Some(FoundSession {
-        id: session.id().clone(),
+        tool: Tool::Claude,
+        id,
         folder: folder.to_string_lossy().into_owned(),
         path: None,
         title: about.title,

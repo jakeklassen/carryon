@@ -13,7 +13,7 @@ use std::{
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
 };
 
-use carryon_core::{path::claude_folder, sync::SessionState};
+use carryon_core::{path::claude_folder, session::Tool, sync::SessionState};
 use carryon_helper::{
     Answer, Job, Listed, Message, OtherBranch, PROTOCOL, StoreReply, Task, frame,
     protocol::Target,
@@ -33,6 +33,8 @@ impl Helper {
         let mut child = Command::new(env!("CARGO_BIN_EXE_carryon-helper"))
             .args(["serve", &PROTOCOL.to_string()])
             .env("CLAUDE_CONFIG_DIR", claude)
+            // Never this user's own.
+            .env("CODEX_HOME", claude.with_file_name("codex"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -167,7 +169,7 @@ fn a_session_goes_to_another_machine_and_back() {
     let json = serde_json::json!({"pid": std::process::id(), "sessionId": ID});
     fs::write(&record, json.to_string()).unwrap();
     let problem = wsl.ask(Task::Pull(target())).unwrap_err();
-    assert!(problem.contains("open in Claude"), "{problem}");
+    assert!(problem.contains("open there"), "{problem}");
     fs::remove_file(record).unwrap();
     assert_eq!(wsl.ask(Task::Pull(target())), Ok(Answer::Synced));
     assert_eq!(fs::read_to_string(wsl.transcript()).unwrap(), text);
@@ -223,6 +225,76 @@ fn a_session_goes_to_another_machine_and_back() {
     assert_eq!(mac.list()[0].other_branch, on(None));
     fs::write(&head, "ref: refs/heads/feat/x\n").unwrap();
     assert_eq!(mac.list()[0].other_branch, None);
+}
+
+#[test]
+fn a_codex_session_goes_to_another_machine_and_back() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let root = PathBuf::from(root.display().to_string().trim_start_matches(r"\\?\"));
+    let (pc, mac) = (Machine::new(&root, "pc"), Machine::new(&root, "mac"));
+    let file = |on: &Machine| {
+        on.folder
+            .join("codex/sessions/2026/01/02")
+            .join(format!("rollout-2026-01-02T03-04-05-{ID}.jsonl"))
+    };
+    let app = |on: &Machine| on.folder.join("code").join("app").display().to_string();
+    let line = |kind: &str, payload: serde_json::Value| {
+        serde_json::json!({"type": kind, "payload": payload}).to_string() + "\n"
+    };
+    // It was started on another host, and continued here.
+    let mut text = line(
+        "session_meta",
+        serde_json::json!({"cwd": "/elsewhere/app", "source": "cli"}),
+    ) + &line("turn_context", serde_json::json!({"cwd": app(&pc)}))
+        + &line(
+            "event_msg",
+            serde_json::json!({"type": "user_message", "message": "Add totals"}),
+        );
+    fs::create_dir_all(file(&pc).parent().unwrap()).unwrap();
+    fs::write(file(&pc), &text).unwrap();
+    let target = || Target {
+        tool: Tool::Codex,
+        ..target()
+    };
+
+    let listed = pc.list();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].tool, Tool::Codex);
+    assert_eq!(listed[0].state, SessionState::OnlyHere);
+    assert_eq!(listed[0].project, Some(target().project));
+    assert_eq!(listed[0].title.as_deref(), Some("Add totals"));
+    assert_eq!(pc.ask(Task::Push(target())), Ok(Answer::Synced));
+    assert_eq!(pc.list()[0].state, SessionState::UpToDate);
+
+    let listed = mac.list();
+    assert_eq!(listed[0].tool, Tool::Codex);
+    assert_eq!(listed[0].state, SessionState::OnlyInVault);
+    assert_eq!(listed[0].title.as_deref(), Some("Add totals"));
+    let problem = mac.ask(Task::Pull(target())).unwrap_err();
+    assert!(problem.contains("Codex hasn't been used"), "{problem}");
+    fs::create_dir(mac.folder.join("codex")).unwrap();
+    assert_eq!(mac.ask(Task::Pull(target())), Ok(Answer::Synced));
+    assert_eq!(fs::read_to_string(file(&mac)).unwrap(), text);
+    // Its own path isn't mentioned yet, but the vault knows the project.
+    let listed = mac.list();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].state, SessionState::UpToDate);
+    assert_eq!(listed[0].path, Some(app(&mac)));
+
+    text += &line("turn_context", serde_json::json!({"cwd": app(&mac)}));
+    fs::write(file(&mac), &text).unwrap();
+    assert_eq!(mac.ask(Task::Push(target())), Ok(Answer::Synced));
+    assert_eq!(pc.list()[0].state, SessionState::UpdateAvailable);
+    let locks = pc.folder.join("codex/thread-writer-locks");
+    fs::create_dir(&locks).unwrap();
+    let lock = fs::File::create(locks.join(format!("{ID}.lock"))).unwrap();
+    lock.lock().unwrap();
+    let problem = pc.ask(Task::Pull(target())).unwrap_err();
+    assert!(problem.contains("open there"), "{problem}");
+    drop(lock);
+    assert_eq!(pc.ask(Task::Pull(target())), Ok(Answer::Synced));
+    assert_eq!(fs::read_to_string(file(&pc)).unwrap(), text);
 }
 
 #[test]

@@ -16,7 +16,7 @@ pub enum Error {
     VaultChanged,
     #[error("the session changed on this host while it was being read; compare again")]
     LocalChanged,
-    #[error("the session is open in Claude; close it first")]
+    #[error("the session is open there; close it first")]
     SessionOpen,
     #[error("can't do that while the session is {0:?}")]
     WrongState(SessionState),
@@ -24,6 +24,17 @@ pub enum Error {
     NoProjectFolder { path: String, in_git: Option<bool> },
     #[error("the vault can't be used: {0}")]
     VaultUnavailable(String),
+    #[error("Codex hasn't been used there yet. Install it and sign in first")]
+    NoCodex,
+    #[error("the session is archived in Codex there; unarchive it first")]
+    Archived,
+    #[error(
+        "it is a fork, and Codex keeps the start of it in the session it was forked from, \
+         so Carryon can't save it yet"
+    )]
+    Fork,
+    #[error("Codex would mix the two copies up. Choose another way to settle it")]
+    WouldMix,
     #[error("not a valid {what}: {value}")]
     Invalid { what: &'static str, value: String },
     #[error("this session is neither here nor in the vault: {0}")]
@@ -39,8 +50,8 @@ impl Error {
     }
 }
 
-/// How to get a project's folder. Carryon doesn't make one: Claude would carry
-/// on in it without the project's files.
+/// How to get a project's folder. Carryon doesn't make one: Claude or Codex
+/// would carry on in it without the project's files.
 fn folder_advice(in_git: Option<bool>) -> &'static str {
     match in_git {
         Some(true) => "It's a Git project, so clone it there first",
