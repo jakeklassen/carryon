@@ -596,6 +596,7 @@ async fn sessions_wait_for_a_vault(cx: &mut TestAppContext) {
 async fn a_downloaded_release_is_offered(cx: &mut TestAppContext) {
     let opened = open(cx, None).await;
     opened.act(cx, |window, _| {
+        assert!(window.try_find("version").is_some());
         assert!(window.try_find("restart-to-update").is_none());
     });
     let (requests, mut asked) = futures::channel::mpsc::unbounded();

@@ -544,18 +544,13 @@ impl MainWindow {
             Some(vault) => (vault.host.name().to_string(), dot(&self.vault_check, cx)),
             None => ("Not set up".into(), cx.theme().warning),
         };
-        div()
+        let places = div()
             .id("sidebar")
-            .w(px(270.))
-            .flex_none()
-            .h_full()
+            .size_full()
             .flex()
             .flex_col()
             .gap_1()
             .p_3()
-            .bg(cx.theme().sidebar)
-            .border_r_1()
-            .border_color(cx.theme().border)
             .child(self.sidebar_row(
                 "Sessions".into(),
                 "".into(),
@@ -568,8 +563,35 @@ impl MainWindow {
             .child(self.add_section(cx))
             .child(heading("Saved to", muted))
             .child(self.sidebar_row("Vault".into(), vault.into(), dot, Page::Vault, cx))
-            .children(self.update_offer(cx))
-            .overflow_y_scrollbar()
+            .overflow_y_scrollbar();
+        div()
+            .w(px(270.))
+            .flex_none()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(cx.theme().sidebar)
+            .border_r_1()
+            .border_color(cx.theme().border)
+            .child(div().flex_1().min_h_0().child(places))
+            // Stays in view however many hosts there are.
+            .child(
+                div()
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .children(self.update_offer(cx))
+                    .child(
+                        div()
+                            .id("version")
+                            .test_support()
+                            .text_center()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(concat!("Carryon ", env!("CARGO_PKG_VERSION"))),
+                    ),
+            )
     }
 
     /// Restarts into a release that was downloaded, once there is one.
@@ -579,7 +601,7 @@ impl MainWindow {
         // Interrupting a copy loses nothing, but it would start over.
         let copying = self.sessions.read(cx).is_working();
         Some(
-            div().pt_3().flex().flex_col().child(
+            div().flex().flex_col().child(
                 Button::new("restart-to-update")
                     .primary()
                     .label(format!("Restart to update to {}", ready.version))

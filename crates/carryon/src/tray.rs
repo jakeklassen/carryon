@@ -5,6 +5,10 @@ use futures::channel::mpsc::UnboundedSender;
 
 use crate::Request;
 
+/// The name and version, as the tray shows them.
+#[cfg(any(windows, target_os = "macos"))]
+const VERSION: &str = concat!("Carryon ", env!("CARGO_PKG_VERSION"));
+
 /// The icon in the tray, for as long as this is kept.
 pub struct Tray {
     #[cfg(any(windows, target_os = "macos"))]
@@ -46,8 +50,16 @@ pub fn start(scale: f32, requests: UnboundedSender<Request>) -> Result<Tray, Str
 
     let open = MenuItem::new("Open Carryon", true, None);
     let quit = MenuItem::new("Quit Carryon", true, None);
-    let menu = Menu::with_items(&[&open, &PredefinedMenuItem::separator(), &quit])
-        .map_err(|e| e.to_string())?;
+    // Only to be read.
+    let version = MenuItem::new(VERSION, false, None);
+    let menu = Menu::with_items(&[
+        &open,
+        &PredefinedMenuItem::separator(),
+        &quit,
+        &PredefinedMenuItem::separator(),
+        &version,
+    ])
+    .map_err(|e| e.to_string())?;
 
     // A send fails only once the app is quitting.
     let from_icon = requests.clone();
@@ -76,7 +88,7 @@ pub fn start(scale: f32, requests: UnboundedSender<Request>) -> Result<Tray, Str
     })));
 
     let icon = TrayIconBuilder::new()
-        .with_tooltip(concat!("Carryon ", env!("CARGO_PKG_VERSION")))
+        .with_tooltip(VERSION)
         .with_icon(image(scale).map_err(|e| e.to_string())?)
         .with_menu(Box::new(menu.clone()))
         .with_menu_on_left_click(cfg!(target_os = "macos"))
