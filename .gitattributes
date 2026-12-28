@@ -1,0 +1,3 @@
+# Windows checkouts too: the app sends its shell script to Linux hosts as it is
+# here, and a carriage return breaks it.
+* text=auto eol=lf

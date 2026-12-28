@@ -1,0 +1,23 @@
+[package]
+name = "carryon-core"
+version.workspace = true
+description = "Comparing sessions, matching folders and the vault format"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tempfile = "3"
+thiserror = "2"
+uuid = { version = "1", features = ["v4"] }
+zstd = "0.14"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }

@@ -1,0 +1,78 @@
+# cargo-deny: known advisories against the dependencies, their licences and
+# where they come from. Run it with `mise run deny`.
+
+[graph]
+# Every platform Carryon is meant for.
+targets = [
+  "x86_64-pc-windows-msvc",
+  "aarch64-pc-windows-msvc",
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+  "aarch64-apple-darwin",
+  "x86_64-apple-darwin",
+]
+all-features = true
+
+[advisories]
+# Vulnerabilities and unsound code anywhere in the tree. An advisory the app
+# cannot act on yet is listed here, with why, rather than turned off.
+# An advisory Carryon can't act on yet is listed here, with why.
+ignore = [
+  { id = "RUSTSEC-2026-0724", reason = "zbus, through GPUI on Linux: another program could cut the app off from D-Bus. Fixed in zbus 6, which GPUI's dependencies don't take yet" },
+  # zip 8, through velopack 1.2: reading a malformed archive. The only archives
+  # Carryon reads are its own update packages, from its GitHub releases.
+  # velopack 1.3 isn't stable yet. The Builds workflow takes vpk to match.
+  { id = "RUSTSEC-2026-0367", reason = "zip via velopack; fixed in zip 9, which velopack 1.3 moves to" },
+  { id = "RUSTSEC-2026-0368", reason = "zip via velopack; fixed in zip 9, which velopack 1.3 moves to" },
+  { id = "RUSTSEC-2026-0369", reason = "zip via velopack; fixed in zip 9, which velopack 1.3 moves to" },
+  { id = "RUSTSEC-2026-0429", reason = "zip via velopack; fixed in zip 9, which velopack 1.3 moves to" },
+  { id = "RUSTSEC-2026-0545", reason = "zip via velopack; fixed in zip 9, which velopack 1.3 moves to" },
+  { id = "RUSTSEC-2026-0546", reason = "zip via velopack; fixed in zip 9, which velopack 1.3 moves to" },
+  { id = "RUSTSEC-2026-0547", reason = "zip via velopack; fixed in zip 9, which velopack 1.3 moves to" },
+  { id = "RUSTSEC-2026-0548", reason = "zip via velopack; fixed in zip 9, which velopack 1.3 moves to" },
+]
+# Unmaintained crates are flagged only among the workspace's own
+# dependencies: deep in GPUI's tree there are several with no maintained
+# replacement, which the app cannot change.
+unmaintained = "workspace"
+# A yanked crate is worth knowing about, not worth failing the check for.
+yanked = "warn"
+
+[licenses]
+# The workspace's own MIT OR Apache-2.0, and the other permissive licences
+# the dependency tree uses. A crate offered under a choice of licences
+# passes if one of them is here.
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "BSL-1.0",
+  "ISC",
+  "Zlib",
+  "0BSD",
+  "CC0-1.0",
+  "Unicode-3.0",
+  "Unlicense",
+  # webpki-roots: the Mozilla root certificates, as data.
+  "CDLA-Permissive-2.0",
+  # dwrote, option-ext and cbindgen: changes to their own files stay
+  # under MPL-2.0; nothing else is affected.
+  "MPL-2.0",
+]
+confidence-threshold = 0.8
+
+[bans]
+# GPUI's tree has dozens of crates at two or more versions (windows-sys,
+# syn, hashbrown...), none of which the app can merge: listing them all
+# would bury what matters.
+multiple-versions = "allow"
+wildcards = "allow"
+
+[sources]
+# crates.io only: no git dependencies, and no other registries.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <!-- For 16 to 24 pixels: no wheels or shading, and lines on whole pixels. -->
+  <path d="M5 5V2a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v3" fill="none" stroke="#8A93A6" stroke-width="1.6"/>
+  <rect x="0" y="4" width="16" height="12" rx="3" fill="#F7B733"/>
+  <path d="M3.5 7l3 3-3 3" fill="none" stroke="#1D2330" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M8.5 13h4" stroke="#1D2330" stroke-width="1.9" stroke-linecap="round"/>
+</svg>

@@ -1,0 +1,53 @@
+[workspace]
+# Carryon is an app, not a library: versions come from git tags, and nothing
+# goes to crates.io.
+git_only = true
+publish = false
+semver_check = false
+# Release only when the Release PR is merged, not on every push to main.
+release_always = false
+# A draft until its packages are attached, so installed copies never see a
+# release they can't download.
+git_release_draft = true
+git_tag_name = "v{{ version }}"
+git_release_name = "Carryon {{ version }}"
+# Propose a release only for changes that reach users.
+release_commits = "^(feat|fix|perf|refactor|revert)[(:!]"
+
+# The app and its libraries share one version, one tag and one changelog.
+[[package]]
+name = "carryon"
+version_group = "app"
+changelog_path = "CHANGELOG.md"
+changelog_include = ["carryon-core", "carryon-helper", "carryon-hosts"]
+
+[[package]]
+name = "carryon-core"
+version_group = "app"
+changelog_update = false
+git_tag_enable = false
+git_release_enable = false
+
+[[package]]
+name = "carryon-helper"
+version_group = "app"
+changelog_update = false
+git_tag_enable = false
+git_release_enable = false
+
+[[package]]
+name = "carryon-hosts"
+version_group = "app"
+changelog_update = false
+git_tag_enable = false
+git_release_enable = false
+
+[changelog]
+# The first matching parser wins, so the skips come before the catch-all.
+commit_parsers = [
+  { message = "^feat", group = "added" },
+  { message = "^fix", group = "fixed" },
+  { message = "^perf", group = "changed" },
+  { message = "^(ci|chore|docs|test|style|build)[(:!]", skip = true },
+  { message = ".*", group = "other" },
+]

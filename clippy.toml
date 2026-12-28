@@ -1,0 +1,5 @@
+# Functions longer than this hide their steps; split them into named ones.
+too-many-lines-threshold = 100
+
+# A failed unwrap is how a test fails.
+allow-unwrap-in-tests = true

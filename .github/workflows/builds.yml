@@ -1,0 +1,179 @@
+# The app for Macs with Apple silicon and for Windows: an installer or zip, and
+# the packages installed copies update from. The Release workflow publishes
+# them. Started by hand, they are builds to try: download them from the run's
+# page, or with `gh run download`.
+
+name: Builds
+
+on:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  # Once, so every app carries the same files.
+  helpers:
+    name: Helpers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: jdx/mise-action@v5
+        with:
+          install_args: rust zig cargo-zigbuild
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: mise run helpers
+        env:
+          # Only the tools above are needed.
+          MISE_TASK_RUN_AUTO_INSTALL: false
+
+      # helpers/<target>/carryon-helper, where the app looks for them.
+      - name: Gather
+        run: |
+          for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple-darwin; do
+            mkdir -p "helpers/$target"
+            cp "target/$target/helper/carryon-helper" "helpers/$target/"
+          done
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: helpers
+          path: helpers
+          if-no-files-found: error
+          retention-days: 14
+
+  mac:
+    name: Mac, Apple silicon
+    needs: helpers
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: jdx/mise-action@v5
+        with:
+          install_args: rust
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # A failed test shouldn't make the next Mac build start over.
+          cache-on-failure: true
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: helpers
+          path: target/helpers
+
+      - name: Build
+        run: cargo build --release --locked -p carryon
+
+      # It was built on Linux, so see that a Mac accepts and runs it.
+      - name: Mac helper
+        run: |
+          helper=target/helpers/aarch64-apple-darwin/carryon-helper
+          chmod +x "$helper"
+          codesign --verify --strict --verbose "$helper"
+          "$helper" --version
+
+      - name: Package
+        run: scripts/package-mac.sh target/helpers
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 8.0.x
+
+      # vpk must match the velopack crate the app was built with.
+      - name: Install vpk
+        shell: bash
+        run: |
+          version=$(awk '/^name = "velopack"\r?$/ { getline; gsub(/["\r]/, "", $3); print $3 }' Cargo.lock)
+          dotnet tool install -g vpk --version "$version"
+
+      - name: Pack
+        shell: bash
+        run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          scripts/pack.sh "$version" target/packages
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: carryon-mac-arm64
+          path: target/packages
+          if-no-files-found: error
+          retention-days: 14
+
+      # After the upload, so a failure here still leaves a build to look at.
+      - name: Install it, and update that
+        shell: bash
+        timeout-minutes: 10
+        run: scripts/test-update.sh target/packages
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Tests
+        run: cargo test --locked
+
+  windows:
+    name: Windows
+    needs: helpers
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: jdx/mise-action@v5
+        with:
+          install_args: rust
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: helpers
+          path: publish/helpers
+
+      - name: Build
+        run: cargo build --release --locked -p carryon
+
+      - name: Gather
+        run: Copy-Item target/release/carryon.exe publish/
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 8.0.x
+
+      # vpk must match the velopack crate the app was built with.
+      - name: Install vpk
+        shell: bash
+        run: |
+          version=$(awk '/^name = "velopack"\r?$/ { getline; gsub(/["\r]/, "", $3); print $3 }' Cargo.lock)
+          dotnet tool install -g vpk --version "$version"
+
+      - name: Pack
+        shell: bash
+        run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          scripts/pack.sh "$version" target/packages
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: carryon-windows-x64
+          path: target/packages
+          if-no-files-found: error
+          retention-days: 14
+
+      # After the upload, so a failure here still leaves a build to look at.
+      - name: Install it, and update that
+        shell: bash
+        timeout-minutes: 10
+        run: scripts/test-update.sh target/packages

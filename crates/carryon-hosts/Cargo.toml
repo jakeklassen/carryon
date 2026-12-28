@@ -1,0 +1,19 @@
+[package]
+name = "carryon-hosts"
+version.workspace = true
+description = "Reaching this machine, WSL distros and SSH hosts, and checking them"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+carryon-core = { path = "../carryon-core" }
+carryon-helper = { path = "../carryon-helper" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"

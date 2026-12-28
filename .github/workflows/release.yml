@@ -1,0 +1,109 @@
+# Every push to main updates a Release PR: the next version in Cargo.toml and
+# its CHANGELOG.md entry, from Conventional Commits. Merging that PR tags the
+# release, builds the packages, tests installing and updating them, and
+# publishes them to GitHub Releases, where installed copies find them.
+#
+# CI runs here on every push to main, and nothing is tagged unless it passes.
+#
+# The repository must allow GitHub Actions to create pull requests (Settings >
+# Actions > General). GitHub holds the PR's own CI run until someone approves
+# it, unless the repository has a RELEASE_PLZ_TOKEN secret: a fine-grained
+# token for it with Contents and Pull requests read and write.
+
+name: Release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+
+  release-pr:
+    name: Update the Release PR
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    concurrency:
+      group: release-plz-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: jdx/mise-action@v5
+        with:
+          install_args: rust
+      - uses: release-plz/action@v0.5
+        with:
+          command: release-pr
+        env:
+          GITHUB_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN || secrets.GITHUB_TOKEN }}
+
+  release:
+    name: Tag a draft release
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: read
+    outputs:
+      tag: ${{ steps.read.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: jdx/mise-action@v5
+        with:
+          install_args: rust
+      - id: release-plz
+        uses: release-plz/action@v0.5
+        with:
+          command: release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # Empty unless merging the Release PR just released a version.
+      - id: read
+        env:
+          RELEASES: ${{ steps.release-plz.outputs.releases }}
+        run: |
+          tag=$(echo "${RELEASES:-[]}" | jq -r 'map(select(.package_name == "carryon")) | .[0].tag // empty')
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  builds:
+    name: Builds
+    needs: release
+    if: needs.release.outputs.tag != ''
+    uses: ./.github/workflows/builds.yml
+
+  publish:
+    name: Publish the release
+    needs: [release, builds]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.release.outputs.tag }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: carryon-*
+          path: packages
+          merge-multiple: true
+      - name: Attach the packages and publish
+        run: |
+          # The feeds are what installed copies look for.
+          test -s packages/releases.win.json
+          test -s packages/releases.osx.json
+          gh release upload "$TAG" packages/*
+          gh release edit "$TAG" --draft=false --latest

@@ -1,0 +1,39 @@
+[tools]
+rust = { version = "1.100.1", components = "clippy,rustfmt", targets = "x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,aarch64-apple-darwin" }
+# Checks the dependencies against deny.toml.
+cargo-deny = "0.22.3"
+# Build the helpers on any OS.
+zig = "0.17.1"
+cargo-zigbuild = "0.25.1"
+
+[tasks.check]
+description = "Formatting, Clippy, the docs and the tests"
+run = [
+  "cargo fmt --all --check",
+  "cargo clippy --all-targets --locked -- -D warnings",
+  { task = "doc" },
+  "cargo test --locked",
+]
+
+# Private items too, so a broken link anywhere fails.
+[tasks.doc]
+description = "The docs, failing on any warning"
+env = { RUSTDOCFLAGS = "-D warnings" }
+run = "cargo doc --workspace --no-deps --document-private-items --locked"
+
+# Not part of check: an advisory published today would fail it without any
+# change here.
+[tasks.deny]
+description = "Advisories, licences and sources of the dependencies"
+run = "cargo deny check"
+
+[tasks.run]
+description = "Carryon, with the helpers it installs on hosts"
+depends = ["helpers"]
+run = "cargo run -p carryon"
+
+# The Linux ones are static, so one file works on any distro. A development build of the app finds
+# them in target/; a packaged one has them in helpers/ beside it.
+[tasks.helpers]
+description = "The helper for each kind of host"
+run = "cargo zigbuild -p carryon-helper --profile helper --locked --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl --target aarch64-apple-darwin"

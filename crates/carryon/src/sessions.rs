@@ -1,0 +1,1052 @@
+//! The Sessions page: every machine's sessions in one list, and the
+//! buttons that take one to any of them.
+
+use std::{
+    ops::Range,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
+
+use carryon_core::{path::ProjectKey, session::SessionId, sync::SessionState};
+use carryon_helper::{
+    Answer, Listed, OtherBranch, Task,
+    protocol::{Place, Target},
+};
+use carryon_hosts::{Config, Connection, Host, SyncError, VaultPlace};
+use gpui_kit::{
+    AnyElement, App, AppContext as _, Context, Div, Entity, Hsla, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, ScrollStrategy, SharedString,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, UniformListScrollHandle,
+    Window,
+    component::{
+        ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _,
+        button::{Button, ButtonVariants as _},
+        input::{InputEvent, InputState},
+        progress::Progress,
+        scroll::ScrollableElement as _,
+        tooltip::Tooltip,
+    },
+    div,
+    prelude::FluentBuilder as _,
+    px, uniform_list,
+};
+
+use crate::{
+    backend::Backend,
+    merged::{Merged, Newest, merge},
+    session::{
+        Action, ago, branch_warning, claude_icon, copy_command, display_title, now, size,
+        ways_to_settle,
+    },
+    ui::{field, note_text, status_line, title},
+};
+
+/// What a machine said it has, or said the last time it answered.
+#[derive(Default)]
+struct Listing {
+    latest: usize,
+    running: bool,
+    problem: Option<String>,
+    sessions: Option<Vec<Listed>>,
+}
+
+/// What is known about a project's folder on a machine.
+enum Looked {
+    Looking,
+    At(Place),
+    Failed(String),
+    /// Its helper is too old to say. Trying is safe.
+    Unknown,
+}
+
+/// A line of the list. All are the same height, so only those on screen are
+/// drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Row {
+    /// By position in `found`.
+    Session(usize),
+    /// The vault, under the open session.
+    Vault(usize),
+    /// A machine, by position in `hosts`, under the open session.
+    Machine(usize, usize),
+}
+
+/// Tall enough for two lines and a button.
+const ROW: f32 = 52.;
+
+/// How often the progress bar moves.
+const PROGRESS_EVERY: Duration = Duration::from_millis(100);
+
+/// How many bytes are copied, and out of how many, written while they are.
+#[derive(Default)]
+struct Copied(Mutex<(u64, u64)>);
+
+impl Copied {
+    fn set(&self, done: u64, total: u64) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = (done, total);
+    }
+
+    fn get(&self) -> (u64, u64) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Something the user asked for, which can take two steps.
+struct Job {
+    id: SessionId,
+    name: String,
+    save_from: Option<Host>,
+    send_to: Option<Host>,
+    target: Target,
+    advice: String,
+}
+
+pub(crate) struct Sessions {
+    backend: Arc<dyn Backend>,
+    hosts: Vec<Host>,
+    vault: Option<VaultPlace>,
+    /// In the order of `hosts`.
+    listings: Vec<Listing>,
+    /// Goes up when the settings change, so late answers are ignored.
+    settings: usize,
+    found: Vec<Merged>,
+    rows: Vec<Row>,
+    /// The session whose machines are shown.
+    open: Option<SessionId>,
+    looked: Vec<(Connection, ProjectKey, Looked)>,
+    /// Only sessions on this machine.
+    only: Option<Connection>,
+    automated: usize,
+    show_automated: bool,
+    search: Entity<InputState>,
+    scroll: UniformListScrollHandle,
+    /// What is being done, and with which session. One at a time.
+    working: Option<(SessionId, String)>,
+    copied: Arc<Copied>,
+    /// How the last thing went, and whether it worked.
+    outcome: Option<(String, bool)>,
+}
+
+impl Sessions {
+    pub(crate) fn new(
+        backend: Arc<dyn Backend>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let search = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Search every machine by title, project or branch")
+        });
+        cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                this.arrange(cx);
+            }
+        })
+        .detach();
+        Self {
+            backend,
+            hosts: Vec::new(),
+            vault: None,
+            listings: Vec::new(),
+            settings: 0,
+            found: Vec::new(),
+            rows: Vec::new(),
+            open: None,
+            looked: Vec::new(),
+            only: None,
+            automated: 0,
+            show_automated: false,
+            search,
+            scroll: UniformListScrollHandle::new(),
+            working: None,
+            copied: Arc::default(),
+            outcome: None,
+        }
+    }
+
+    /// Called when the page is shown: takes the settings as they are now, and
+    /// asks every machine again.
+    pub(crate) fn open(&mut self, config: &Config, cx: &mut Context<Self>) {
+        if self.vault != config.vault || self.hosts != config.hosts {
+            self.settings += 1;
+            self.hosts.clone_from(&config.hosts);
+            self.vault.clone_from(&config.vault);
+            self.listings = self.hosts.iter().map(|_| Listing::default()).collect();
+            let only = self.only.take();
+            self.only = only.filter(|only| self.hosts.iter().any(|h| h.connection == *only));
+        }
+        self.refresh(cx);
+    }
+
+    /// Whether something is being saved, sent or settled.
+    pub(crate) fn is_working(&self) -> bool {
+        self.working.is_some()
+    }
+
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        let Some(vault) = self.vault.clone() else {
+            return;
+        };
+        for (at, host) in self.hosts.iter().cloned().enumerate() {
+            let listing = &mut self.listings[at];
+            listing.latest += 1;
+            listing.running = true;
+            let (number, settings) = (listing.latest, self.settings);
+            let (backend, vault) = (self.backend.clone(), vault.clone());
+            let reading = cx
+                .background_executor()
+                .spawn(async move { backend.sync(&host, &vault, Task::List, &|_, _| {}) });
+            cx.spawn(async move |this, cx| {
+                let result = reading.await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.settings != settings || this.listings[at].latest != number {
+                        return;
+                    }
+                    let listing = &mut this.listings[at];
+                    listing.running = false;
+                    listing.problem = match result {
+                        Ok(Answer::Sessions(sessions)) => {
+                            listing.sessions = Some(sessions);
+                            None
+                        }
+                        Ok(other) => Some(format!("unexpected answer: {other:?}")),
+                        Err(e) => Some(e.to_string()),
+                    };
+                    this.arrange(cx);
+                });
+            })
+            .detach();
+        }
+        self.looked.clear();
+        self.arrange(cx);
+    }
+
+    /// Works out the lines to show.
+    fn arrange(&mut self, cx: &mut Context<Self>) {
+        let search = self.search.read(cx).value().trim().to_lowercase();
+        let lists = self.hosts.iter().zip(&self.listings);
+        let all =
+            merge(lists.filter_map(|(host, listing)| {
+                Some((&host.connection, listing.sessions.as_deref()?))
+            }));
+        let only = self.only.as_ref();
+        self.automated = 0;
+        self.found = all
+            .into_iter()
+            .filter(|session| only.is_none_or(|only| session.copy_on(only).is_some()))
+            .filter(|session| session.matches(&search))
+            .filter(|session| {
+                let automated = session.is_automated();
+                self.automated += usize::from(automated);
+                !automated || self.show_automated
+            })
+            .collect();
+        self.rows.clear();
+        let mut look_for = None;
+        for (at, session) in self.found.iter().enumerate() {
+            self.rows.push(Row::Session(at));
+            if self.open.as_ref() == Some(&session.id) && session.project.is_some() {
+                self.rows.push(Row::Vault(at));
+                let machines = 0..self.hosts.len();
+                self.rows
+                    .extend(machines.map(|host| Row::Machine(at, host)));
+                look_for = Some(session.clone());
+            }
+        }
+        if let Some(session) = look_for {
+            self.look(&session, cx);
+        }
+        cx.notify();
+    }
+
+    /// Asks the machines without the latest copy whether it could go there.
+    fn look(&mut self, session: &Merged, cx: &mut Context<Self>) {
+        let (Some(project), Some(vault)) = (&session.project, &self.vault) else {
+            return;
+        };
+        for host in &self.hosts {
+            let connection = &host.connection;
+            let known = self
+                .looked
+                .iter()
+                .any(|(c, p, _)| c == connection && p == project);
+            if known || session.is_current_on(connection) {
+                continue;
+            }
+            self.looked
+                .push((connection.clone(), project.clone(), Looked::Looking));
+            let looking = cx.background_executor().spawn({
+                let (backend, host, vault) = (self.backend.clone(), host.clone(), vault.clone());
+                let task = Task::Look(project.clone());
+                async move { backend.sync(&host, &vault, task, &|_, _| {}) }
+            });
+            let (connection, project) = (connection.clone(), project.clone());
+            cx.spawn(async move |this, cx| {
+                let result = looking.await;
+                let _ = this.update(cx, |this, cx| {
+                    let mut looked = this.looked.iter_mut();
+                    let entry = looked.find(|(c, p, _)| *c == connection && *p == project);
+                    // Forgotten by a refresh, which asks again.
+                    let Some((_, _, looked)) = entry else {
+                        return;
+                    };
+                    *looked = match result {
+                        Ok(Answer::Place(place)) => Looked::At(place),
+                        Err(SyncError::Lost { reason, .. })
+                            if reason.contains("unknown variant") =>
+                        {
+                            Looked::Unknown
+                        }
+                        Ok(_) => Looked::Unknown,
+                        Err(e) => Looked::Failed(e.to_string()),
+                    };
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    fn looked(&self, connection: &Connection, session: &Merged) -> Option<&Looked> {
+        let project = session.project.as_ref()?;
+        let mut looked = self.looked.iter();
+        let (_, _, looked) = looked.find(|(c, p, _)| c == connection && p == project)?;
+        Some(looked)
+    }
+
+    fn host(&self, connection: &Connection) -> Option<&Host> {
+        self.hosts.iter().find(|h| h.connection == *connection)
+    }
+
+    fn toggle(&mut self, id: &SessionId, cx: &mut Context<Self>) {
+        self.open = Some(id.clone()).filter(|id| self.open.as_ref() != Some(id));
+        self.arrange(cx);
+    }
+
+    /// Saves the session's latest work if the vault doesn't have it, then
+    /// brings it to `to`, if anywhere.
+    fn send(&mut self, session: &Merged, to: Option<&Connection>, cx: &mut Context<Self>) {
+        let Some(project) = session.project.clone() else {
+            return;
+        };
+        let save_from = match session.newest() {
+            Newest::Conflict => return,
+            Newest::Vault => None,
+            Newest::On(on) => self.host(&on).cloned(),
+        };
+        let send_to = to.and_then(|to| self.host(to)).cloned();
+        let warning = to.and_then(|to| self.other_branch(to, session));
+        let advice = warning.map_or_default(|branches| {
+            let warning = branch_warning(&branches);
+            format!(" {warning}. Switch branches before you continue it.")
+        });
+        let job = Job {
+            id: session.id.clone(),
+            name: display_title(&session.latest),
+            save_from,
+            send_to,
+            target: Target {
+                project,
+                session: session.id.clone(),
+            },
+            advice,
+        };
+        self.start(job, cx);
+    }
+
+    fn start(&mut self, job: Job, cx: &mut Context<Self>) {
+        let Some(vault) = self.vault.clone().filter(|_| self.working.is_none()) else {
+            return;
+        };
+        self.outcome = None;
+        // Before the first step says more, so a second click does nothing.
+        self.working = Some((job.id.clone(), "Working…".into()));
+        let backend = self.backend.clone();
+        self.copied = Arc::default();
+        let copied = self.copied.clone();
+        Self::show_progress(cx);
+        cx.spawn(async move |this, cx| {
+            let run = |host: Host, task: Task| {
+                let (backend, vault) = (backend.clone(), vault.clone());
+                let copied = copied.clone();
+                copied.set(0, 0);
+                cx.background_executor().spawn(async move {
+                    backend.sync(&host, &vault, task, &|done, total| copied.set(done, total))
+                })
+            };
+            let say = |text: String| {
+                let id = job.id.clone();
+                let _ = this.update(&mut cx.clone(), |this, cx| {
+                    this.working = Some((id, text));
+                    cx.notify();
+                });
+            };
+            let name = &job.name;
+            let mut saved = false;
+            let mut outcome = None;
+            if let Some(from) = job.save_from {
+                say("Saving to the vault…".into());
+                let place = place_name(&from.connection).to_string();
+                match run(from, Task::Push(job.target.clone())).await {
+                    Ok(_) => saved = true,
+                    Err(e) => {
+                        let text = format!("Couldn't save “{name}” from {place}: {e}.");
+                        outcome = Some((text, false));
+                    }
+                }
+            }
+            if let (Some(to), None) = (job.send_to, &outcome) {
+                let place = place_name(&to.connection).to_string();
+                say(format!("Sending to {place}…"));
+                outcome = Some(match run(to, Task::Pull(job.target)).await {
+                    Ok(_) => (
+                        format!("“{name}” is ready to continue on {place}.{}", job.advice),
+                        true,
+                    ),
+                    Err(e) if saved => (
+                        format!("“{name}” is saved in the vault, but couldn't go to {place}: {e}."),
+                        false,
+                    ),
+                    Err(e) => (format!("Couldn't send “{name}” to {place}: {e}."), false),
+                });
+            }
+            let outcome =
+                outcome.unwrap_or_else(|| (format!("“{name}” is saved in the vault."), true));
+            let _ = this.update(cx, |this, cx| {
+                this.working = None;
+                this.outcome = Some(outcome);
+                this.refresh(cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Draws again while something is copied, to move the bar.
+    fn show_progress(cx: &mut Context<Self>) {
+        let mut shown = (0, 0);
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(PROGRESS_EVERY).await;
+                let going = this.update(cx, |this, cx| {
+                    let copied = this.copied.get();
+                    if copied != shown {
+                        shown = copied;
+                        cx.notify();
+                    }
+                    this.working.is_some()
+                });
+                if !going.unwrap_or_default() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Does one of the things that settle a conflict.
+    fn settle(
+        &mut self,
+        session: &Merged,
+        on: &Connection,
+        action: Action,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(host), Some(vault), Some(project), None) = (
+            self.host(on).cloned(),
+            self.vault.clone(),
+            session.project.clone(),
+            &self.working,
+        ) else {
+            return;
+        };
+        self.working = Some((session.id.clone(), "Working…".into()));
+        self.outcome = None;
+        let name = display_title(&session.latest);
+        let place = place_name(on).to_string();
+        let task = (action.task)(Target {
+            project,
+            session: session.id.clone(),
+        });
+        let backend = self.backend.clone();
+        let doing = cx
+            .background_executor()
+            .spawn(async move { backend.sync(&host, &vault, task, &|_, _| {}) });
+        cx.spawn(async move |this, cx| {
+            let result = doing.await;
+            let _ = this.update(cx, |this, cx| {
+                this.working = None;
+                this.outcome = Some(match result {
+                    Ok(_) => (format!("“{name}”: {} {place}.", action.done), true),
+                    Err(e) => (
+                        format!("{} “{name}” on {place}: {e}.", action.failed),
+                        false,
+                    ),
+                });
+                this.refresh(cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Set when the project on that machine is on another branch than the
+    /// session was.
+    fn other_branch(&self, on: &Connection, session: &Merged) -> Option<OtherBranch> {
+        let Some(Looked::At(place)) = self.looked(on, session) else {
+            return None;
+        };
+        let was = session.latest.branch.clone()?;
+        let here = place.branch.clone()?;
+        (was != here).then_some(OtherBranch {
+            session: was,
+            here: Some(here),
+        })
+    }
+
+    fn filters(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let choice = |id: String, label: String, only: Option<Connection>| {
+            Button::new(SharedString::from(id))
+                .label(label)
+                .small()
+                .ghost()
+                .selected(self.only == only)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.only.clone_from(&only);
+                    this.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    this.arrange(cx);
+                }))
+        };
+        let machines = self.hosts.iter().map(|host| {
+            choice(
+                format!("only-{}", host.name()),
+                capitalized(place_name(&host.connection)),
+                Some(host.connection.clone()),
+            )
+        });
+        let machines: Vec<_> = machines.collect();
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .child(choice("only-all".into(), "All machines".into(), None))
+            .children(machines)
+    }
+
+    fn automated_button(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        (self.automated > 0).then(|| {
+            let label = if self.show_automated {
+                format!("Hide {} automated", self.automated)
+            } else {
+                format!("Show {} automated", self.automated)
+            };
+            Button::new("toggle-automated")
+                .label(label)
+                .small()
+                .ghost()
+                .tooltip("Run by a script with claude -p, and not saved to the vault")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.show_automated = !this.show_automated;
+                    this.arrange(cx);
+                }))
+        })
+    }
+
+    /// The machines that couldn't be read. Not in the way of the others.
+    fn problems(&self, cx: &Context<Self>) -> Vec<AnyElement> {
+        let mut problems = Vec::new();
+        for (host, listing) in self.hosts.iter().zip(&self.listings) {
+            let Some(problem) = &listing.problem else {
+                continue;
+            };
+            let old = if listing.sessions.is_some() {
+                " Showing what was there before."
+            } else {
+                ""
+            };
+            let name = capitalized(place_name(&host.connection));
+            problems.push(
+                div()
+                    .id(SharedString::from(format!("unread-{}", host.name())))
+                    .test_support()
+                    .text_sm()
+                    .text_color(cx.theme().warning)
+                    .child(format!("Couldn't read {name}: {problem}.{old}"))
+                    .into_any_element(),
+            );
+        }
+        problems
+    }
+
+    fn row(&self, row: Row, cx: &mut Context<Self>) -> AnyElement {
+        let line = div()
+            .h(px(ROW))
+            .w_full()
+            .flex()
+            .items_center()
+            .gap_3()
+            .pl_3()
+            // Clear of the scrollbar.
+            .pr_5()
+            .text_sm()
+            .border_b_1()
+            .border_color(cx.theme().border);
+        match row {
+            Row::Session(at) => match self.found.get(at) {
+                Some(session) => self.session_row(line, session, cx),
+                None => line.into_any_element(),
+            },
+            Row::Vault(at) => match self.found.get(at) {
+                Some(session) => self.vault_row(line, session, cx),
+                None => line.into_any_element(),
+            },
+            Row::Machine(at, host) => match (self.found.get(at), self.hosts.get(host)) {
+                (Some(session), Some(_)) => self.machine_row(line, session, host, cx),
+                _ => line.into_any_element(),
+            },
+        }
+    }
+
+    fn session_row(&self, line: Div, session: &Merged, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let name = display_title(&session.latest);
+        let when = ago(now().saturating_sub(session.latest.modified));
+        let project = match &session.project {
+            // One in the code folder itself.
+            Some(project) if project.path().is_empty() => project.to_string(),
+            Some(project) => project.path().to_string(),
+            None => "outside the code folder".into(),
+        };
+        let (places, saved, color) = whereabouts(session, cx);
+        let size = size(session.latest.size);
+        let about = format!("{places}{saved}. {project}, {size}, {when}");
+        line.id(SharedString::from(format!("session-{}", session.id)))
+            .aria_label(format!("{name}: {about}"))
+            .test_support()
+            .child(claude_icon())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("title-{}", session.id)))
+                            .truncate()
+                            .tooltip({
+                                let text = format!("{name}\n{about}");
+                                move |window, cx| Tooltip::new(text.clone()).build(window, cx)
+                            })
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_1()
+                            .text_xs()
+                            .text_color(muted)
+                            .whitespace_nowrap()
+                            .child(places)
+                            .child(div().text_color(color).child(saved))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(format!("· {project} · {size} · {when}")),
+                            ),
+                    ),
+            )
+            .child(self.session_buttons(session, cx))
+            .into_any_element()
+    }
+
+    /// What is being done, and how far it is once that is known.
+    fn progress(&self, doing: &str, cx: &Context<Self>) -> impl IntoElement {
+        let (done, total) = self.copied.get();
+        let known = total > 0;
+        let text = if known {
+            format!("{doing} {} of {}", size(done), size(total))
+        } else {
+            doing.to_string()
+        };
+        div()
+            .id("copying")
+            .aria_label(text.clone())
+            .test_support()
+            .flex_none()
+            .w(px(260.))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .text_xs()
+            .text_color(cx.theme().muted_foreground)
+            .child(text)
+            .when(known, |column| {
+                column.child(Progress::new("copied").value(percent(done, total)))
+            })
+    }
+
+    fn session_buttons(&self, session: &Merged, cx: &mut Context<Self>) -> AnyElement {
+        let id = &session.id;
+        if session.project.is_none() {
+            return div().into_any_element();
+        }
+        if let Some((_, doing)) = self.working.as_ref().filter(|(working, _)| working == id) {
+            return self.progress(doing, cx).into_any_element();
+        }
+        let busy = self.working.is_some();
+        let newest = session.newest();
+        let here = Connection::ThisMachine;
+        let bring = newest != Newest::Conflict
+            && self.host(&here).is_some()
+            && !session.is_current_on(&here);
+        let open = self.open.as_ref() == Some(id);
+        let button = |name: &str, label: &str| {
+            Button::new(SharedString::from(format!("{name}-{id}")))
+                .label(label.to_string())
+                .disabled(busy)
+        };
+        let resume = session
+            .copy_on(&here)
+            .filter(|_| session.is_current_on(&here))
+            .and_then(|copy| copy_command(copy, cfg!(windows)));
+        div()
+            .flex()
+            .flex_none()
+            .gap_2()
+            .when(bring, |row| {
+                let session = session.clone();
+                row.child(
+                    button("continue-here", "Continue here")
+                        .tooltip("Saves it to the vault if needed, and brings it to this machine")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.send(&session, Some(&Connection::ThisMachine), cx);
+                        })),
+                )
+            })
+            .child({
+                let id = id.clone();
+                let label = if newest == Newest::Conflict {
+                    "Settle"
+                } else {
+                    "Send to"
+                };
+                button("open", label)
+                    .icon(if open {
+                        IconName::ChevronUp
+                    } else {
+                        IconName::ChevronDown
+                    })
+                    .selected(open)
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(&id, cx)))
+            })
+            .children(resume)
+            .into_any_element()
+    }
+
+    fn vault_row(&self, line: Div, session: &Merged, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let (muted, warning, success) = (theme.muted_foreground, theme.warning, theme.success);
+        let newest = session.newest();
+        let (text, color) = match newest {
+            Newest::Conflict => ("Has one of the copies", muted),
+            Newest::Vault => ("Has the latest", success),
+            Newest::On(_) if session.in_vault => ("Has an older copy", warning),
+            Newest::On(_) => ("Not saved yet", warning),
+        };
+        let unsaved = matches!(newest, Newest::On(_));
+        line.id(SharedString::from(format!("vault-{}", session.id)))
+            .aria_label(format!("Vault: {text}"))
+            .test_support()
+            .pl(px(40.))
+            .bg(cx.theme().sidebar)
+            .child(div().w(px(130.)).flex_none().child("Vault"))
+            .child(div().flex_1().text_xs().text_color(color).child(text))
+            .when(unsaved, |row| {
+                let id = SharedString::from(format!("save-{}", session.id));
+                let session = session.clone();
+                row.child(
+                    Button::new(id)
+                        .label("Save")
+                        .tooltip("Saves it to the vault, and sends it nowhere else")
+                        .disabled(self.working.is_some())
+                        .on_click(cx.listener(move |this, _, _, cx| this.send(&session, None, cx))),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// What to say about a session on a machine, in which color, and whether it
+    /// can be sent there.
+    fn machine_note(&self, session: &Merged, at: usize, cx: &App) -> (String, Hsla, bool) {
+        let listing = &self.listings[at];
+        let connection = &self.hosts[at].connection;
+        let theme = cx.theme();
+        let (muted, warning, danger) = (theme.muted_foreground, theme.warning, theme.danger);
+        let copy = session.copy_on(connection);
+        let current = session.is_current_on(connection);
+        let conflict = session.newest() == Newest::Conflict;
+        let looked = self.looked(connection, session);
+        let other_branch = self.other_branch(connection, session);
+        let mut ready = false;
+        let (text, color) = if conflict {
+            match copy.map(|copy| copy.state) {
+                Some(SessionState::Diverged) => (
+                    "Continued here and somewhere else. Choose what to keep".into(),
+                    danger,
+                ),
+                Some(SessionState::ChangesToPush) => (
+                    "New work here too. Save one of them, then settle the other".into(),
+                    danger,
+                ),
+                Some(_) => ("Has the vault's copy, or an older one".into(), muted),
+                None => ("Not here".into(), muted),
+            }
+        } else if current {
+            ("Has the latest".into(), theme.success)
+        } else {
+            match looked {
+                _ if listing.sessions.is_none() && listing.problem.is_some() => {
+                    (listing.problem.clone().unwrap_or_default(), warning)
+                }
+                None | Some(Looked::Looking) => ("Checking…".into(), muted),
+                Some(Looked::Failed(problem)) => (problem.clone(), warning),
+                // Trying is safe: without the folder, it only gets saved.
+                Some(Looked::Unknown) => {
+                    ready = true;
+                    let text = "Update its helper to see whether it has the project's folder";
+                    (text.into(), warning)
+                }
+                Some(Looked::At(place)) if !place.exists => (
+                    format!(
+                        "{} doesn't exist there. Clone or create it first",
+                        place.path
+                    ),
+                    warning,
+                ),
+                _ => {
+                    ready = true;
+                    match (&other_branch, copy) {
+                        (Some(branches), _) => (branch_warning(branches), warning),
+                        (None, Some(_)) => ("Has an older copy".into(), muted),
+                        (None, None) => ("Ready".into(), muted),
+                    }
+                }
+            }
+        };
+        (text, color, ready)
+    }
+
+    /// One machine, and what can be done with the session there.
+    fn machine_row(
+        &self,
+        line: Div,
+        session: &Merged,
+        at: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let host = &self.hosts[at];
+        let connection = &host.connection;
+        let id = format!("{}-{}", host.name(), session.id);
+        let copy = session.copy_on(connection);
+        let current = session.is_current_on(connection);
+        let conflict = session.newest() == Newest::Conflict;
+        let (text, color, ready) = self.machine_note(session, at, cx);
+        let busy = self.working.is_some();
+        let settle = copy.filter(|_| conflict).map_or(&[][..], ways_to_settle);
+        let settle: Vec<_> = settle
+            .iter()
+            .map(|action| {
+                let (session, on) = (session.clone(), connection.clone());
+                Button::new(SharedString::from(format!("{}-{id}", action.id)))
+                    .label(action.label)
+                    .tooltip(action.explanation)
+                    .disabled(busy)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.settle(&session, &on, *action, cx);
+                    }))
+            })
+            .collect();
+        let windows = cfg!(windows) && *connection == Connection::ThisMachine;
+        let resume = copy
+            .filter(|_| current)
+            .and_then(|copy| copy_command(copy, windows));
+        let label = if *connection == Connection::ThisMachine {
+            "Continue here"
+        } else {
+            "Send"
+        };
+        line.id(SharedString::from(format!("machine-{id}")))
+            .aria_label(format!("{}: {text}", host.name()))
+            .test_support()
+            .pl(px(40.))
+            .bg(cx.theme().sidebar)
+            .child(
+                div()
+                    .w(px(130.))
+                    .flex_none()
+                    .truncate()
+                    .child(capitalized(place_name(connection))),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("machine-note-{id}")))
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(color)
+                    .tooltip({
+                        let text = text.clone();
+                        move |window, cx| Tooltip::new(text.clone()).build(window, cx)
+                    })
+                    .child(text),
+            )
+            .children(settle)
+            .when(!conflict && !current, |row| {
+                let (session, to) = (session.clone(), connection.clone());
+                row.child(
+                    Button::new(SharedString::from(format!("send-{id}")))
+                        .label(label)
+                        .disabled(busy || !ready)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.send(&session, Some(&to), cx);
+                        })),
+                )
+            })
+            .children(resume)
+            .into_any_element()
+    }
+
+    fn list(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.rows.is_empty() {
+            let reading = self.listings.iter().any(|listing| listing.running);
+            let text = if reading {
+                "Reading the sessions…"
+            } else {
+                "No sessions to show."
+            };
+            return note_text(text, cx).into_any_element();
+        }
+        div()
+            .flex_1()
+            .min_h_0()
+            .relative()
+            .rounded_lg()
+            .border_1()
+            .border_color(cx.theme().border)
+            .child(
+                uniform_list(
+                    "sessions",
+                    self.rows.len(),
+                    cx.processor(|this, range: Range<usize>, _, cx| {
+                        let rows = this.rows.get(range).unwrap_or_default();
+                        rows.iter()
+                            .map(|row| this.row(*row, cx))
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .track_scroll(&self.scroll)
+                .size_full(),
+            )
+            .vertical_scrollbar(&self.scroll)
+            .into_any_element()
+    }
+}
+
+/// Where it is, and whether the vault has it, in that color.
+fn whereabouts(session: &Merged, cx: &App) -> (String, &'static str, Hsla) {
+    let theme = cx.theme();
+    let names = |current: bool| {
+        let copies = session.copies.iter();
+        let names = copies
+            .filter(|(on, _)| session.is_current_on(on) == current)
+            .map(|(on, _)| capitalized(place_name(on)));
+        names.collect::<Vec<_>>().join(", ")
+    };
+    let newest = session.newest();
+    let mut places = names(true);
+    // What the others have is older, except in a conflict.
+    let others = names(false);
+    if newest == Newest::Conflict {
+        places = others;
+    } else if places.is_empty() && !others.is_empty() {
+        places = format!("Older on {others}");
+    }
+    let separator = if places.is_empty() { "" } else { " ·" };
+    let (saved, color) = match newest {
+        Newest::Conflict => ("conflict", theme.danger),
+        Newest::Vault if session.copies.is_empty() => ("Only in the vault", theme.success),
+        Newest::Vault => ("in the vault", theme.success),
+        Newest::On(_) if session.in_vault => ("new work not in the vault", theme.warning),
+        Newest::On(_) => ("not in the vault", theme.warning),
+    };
+    (places + separator, saved, color)
+}
+
+#[allow(clippy::cast_precision_loss, reason = "it is for a small bar")]
+fn percent(done: u64, total: u64) -> f32 {
+    done as f32 / total.max(1) as f32 * 100.
+}
+
+/// A machine's name in a sentence, without the user.
+fn place_name(connection: &Connection) -> &str {
+    match connection {
+        Connection::ThisMachine => "this machine",
+        other => other.name().rsplit('@').next().unwrap_or_default(),
+    }
+}
+
+/// Only "this machine" isn't a name.
+fn capitalized(name: &str) -> String {
+    name.replace("this machine", "This machine")
+}
+
+impl Render for Sessions {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let page = div().size_full().flex().flex_col().gap_3().p_6().child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(title("Sessions", "", muted))
+                .children(self.automated_button(cx)),
+        );
+        if self.vault.is_none() {
+            return page.child(status_line(
+                "sessions-need-vault",
+                "Set up the vault first. It is where sessions are saved.".into(),
+                muted,
+            ));
+        }
+        let waiting = self.listings.iter().filter(|l| l.running).count();
+        let label = match waiting {
+            0 => "Refresh".to_string(),
+            _ => format!("Reading {waiting}…"),
+        };
+        page.child(
+            div()
+                .flex()
+                .gap_2()
+                .child(field("find-session", "Find a session", &self.search))
+                .child(
+                    Button::new("refresh")
+                        .label(label)
+                        .loading(waiting > 0)
+                        .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
+                ),
+        )
+        .child(self.filters(cx))
+        .children(self.problems(cx))
+        .when_some(self.outcome.clone(), |page, (text, worked)| {
+            let color = if worked {
+                cx.theme().success
+            } else {
+                cx.theme().danger
+            };
+            page.child(status_line("outcome", text, color))
+        })
+        .child(self.list(cx))
+    }
+}
