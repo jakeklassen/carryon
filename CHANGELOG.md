@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.3](https://github.com/jakeklassen/carryon/compare/v0.1.2...v0.1.3) - 2026-12-29
+
+### Added
+
+- check for updates when asked
+
+### Fixed
+
+- keep the progress of a copy on one line
+
 ## [0.1.2](https://github.com/jakeklassen/carryon/compare/v0.1.1...v0.1.2) - 2026-12-29
 
 ### Added
