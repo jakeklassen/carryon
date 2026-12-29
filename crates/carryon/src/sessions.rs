@@ -1,7 +1,8 @@
-//! The Sessions page: every machine's sessions in one list, and the
-//! buttons that take one to any of them.
+//! The Sessions page: every machine's sessions, by project or in one list,
+//! and the buttons that take one to any of them.
 
 use std::{
+    collections::{HashMap, HashSet},
     ops::Range,
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
@@ -19,11 +20,11 @@ use carryon_helper::{
 use carryon_hosts::{Config, Connection, Host, SyncError, VaultPlace};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Div, Entity, Hsla, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, ScrollStrategy, SharedString,
+    IntoElement, ParentElement as _, Pixels, Render, Role, ScrollStrategy, SharedString,
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, UniformListScrollHandle,
     Window,
     component::{
-        ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _,
+        ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{InputEvent, InputState},
         progress::Progress,
@@ -67,6 +68,8 @@ enum Looked {
 /// drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Row {
+    /// A project's folder, by its position in `folders`.
+    Folder(usize),
     /// By position in `found`.
     Session(usize),
     /// The vault, under the open session.
@@ -74,6 +77,19 @@ enum Row {
     /// A machine, by position in `hosts`, under the open session.
     Machine(usize, usize),
 }
+
+/// A project, with its sessions from every machine.
+struct Folder {
+    /// `None` for the sessions outside the code folder.
+    project: Option<ProjectKey>,
+    sessions: usize,
+    /// When the latest of them was used.
+    modified: u64,
+    open: bool,
+}
+
+/// How much further in sessions are when they are in folders.
+const INDENT: f32 = 16.;
 
 /// Tall enough for two lines and a button.
 const ROW: f32 = 52.;
@@ -113,8 +129,13 @@ pub(crate) struct Sessions {
     listings: Vec<Listing>,
     /// Goes up when the settings change, so late answers are ignored.
     settings: usize,
+    /// Latest first, or by folder.
     found: Vec<Merged>,
     rows: Vec<Row>,
+    /// The one with the latest session first. Empty when `by_folder` is off.
+    folders: Vec<Folder>,
+    by_folder: bool,
+    closed: HashSet<Option<ProjectKey>>,
     /// The session whose machines are shown.
     open: Option<SessionId>,
     looked: Vec<(Connection, ProjectKey, Looked)>,
@@ -156,6 +177,9 @@ impl Sessions {
             settings: 0,
             found: Vec::new(),
             rows: Vec::new(),
+            folders: Vec::new(),
+            by_folder: true,
+            closed: HashSet::new(),
             open: None,
             looked: Vec::new(),
             only: None,
@@ -246,9 +270,27 @@ impl Sessions {
                 !automated || self.show_automated
             })
             .collect();
+        self.folders.clear();
+        if self.by_folder {
+            // What was searched for shouldn't stay hidden.
+            let closed = |project: &_| search.is_empty() && self.closed.contains(project);
+            self.folders = into_folders(&mut self.found, closed);
+        }
         self.rows.clear();
         let mut look_for = None;
+        let mut folders = self.folders.iter().enumerate();
+        let (mut left, mut shown) = (0, true);
         for (at, session) in self.found.iter().enumerate() {
+            if left == 0
+                && let Some((folder, Folder { sessions, open, .. })) = folders.next()
+            {
+                self.rows.push(Row::Folder(folder));
+                (left, shown) = (*sessions, *open);
+            }
+            left = left.saturating_sub(1);
+            if !shown {
+                continue;
+            }
             self.rows.push(Row::Session(at));
             if self.open.as_ref() == Some(&session.id) && session.project.is_some() {
                 self.rows.push(Row::Vault(at));
@@ -543,6 +585,48 @@ impl Sessions {
             .children(machines)
     }
 
+    /// Switches between folders and one list, and opens or closes them all.
+    fn layout_buttons(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let searching = !self.search.read(cx).value().trim().is_empty();
+        let any_open = self.folders.iter().any(|folder| folder.open);
+        let folders = self.by_folder && !searching && !self.folders.is_empty();
+        div()
+            .flex()
+            .flex_none()
+            .gap_1()
+            .when(folders, |row| {
+                row.child(
+                    Button::new("toggle-folders")
+                        .label(if any_open { "Close all" } else { "Open all" })
+                        .small()
+                        .ghost()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.closed.clear();
+                            if any_open {
+                                let all = this.folders.iter().map(|f| f.project.clone());
+                                this.closed.extend(all);
+                            }
+                            this.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                            this.arrange(cx);
+                        })),
+                )
+            })
+            .child(
+                Button::new("by-folder")
+                    .label("Folders")
+                    .icon(IconName::Folder)
+                    .small()
+                    .ghost()
+                    .selected(self.by_folder)
+                    .tooltip("Groups the sessions by project. Without it, the latest come first")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.by_folder = !this.by_folder;
+                        this.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                        this.arrange(cx);
+                    })),
+            )
+    }
+
     fn automated_button(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         (self.automated > 0).then(|| {
             let label = if self.show_automated {
@@ -602,6 +686,10 @@ impl Sessions {
             .border_b_1()
             .border_color(cx.theme().border);
         match row {
+            Row::Folder(at) => match self.folders.get(at) {
+                Some(folder) => Self::folder_row(line, folder, cx),
+                None => line.into_any_element(),
+            },
             Row::Session(at) => match self.found.get(at) {
                 Some(session) => self.session_row(line, session, cx),
                 None => line.into_any_element(),
@@ -617,21 +705,72 @@ impl Sessions {
         }
     }
 
+    /// Further in than its folder, if it has one.
+    fn left(&self, by: f32) -> Pixels {
+        px(if self.by_folder { by + INDENT } else { by })
+    }
+
+    fn folder_row(line: Div, folder: &Folder, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let (muted, accent, ring) = (theme.muted_foreground, theme.sidebar_accent, theme.ring);
+        let name = match &folder.project {
+            None => "Outside the code folder".into(),
+            project => project_name(project.as_ref()),
+        };
+        let count = match folder.sessions {
+            1 => "1 session".to_string(),
+            count => format!("{count} sessions"),
+        };
+        let when = ago(now().saturating_sub(folder.modified));
+        let about = format!("{count} · {when}");
+        let state = if folder.open { "open" } else { "closed" };
+        let project = folder.project.clone();
+        line.id(SharedString::from(format!("folder-{name}")))
+            .role(Role::Button)
+            .aria_label(format!("{name}, {state}: {count}, {when}"))
+            .test_support()
+            .tab_index(0)
+            .focus_visible(|row| row.border_color(ring))
+            .cursor_pointer()
+            .bg(theme.sidebar)
+            .hover(|row| row.bg(accent))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !this.closed.remove(&project) {
+                    this.closed.insert(project.clone());
+                }
+                this.arrange(cx);
+            }))
+            .child(
+                Icon::new(if folder.open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .size_4()
+                .text_color(muted),
+            )
+            .child(div().flex_1().min_w_0().truncate().child(name))
+            .child(div().flex_none().text_xs().text_color(muted).child(about))
+            .into_any_element()
+    }
+
     fn session_row(&self, line: Div, session: &Merged, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
         let name = display_title(&session.latest);
         let when = ago(now().saturating_sub(session.latest.modified));
-        let project = match &session.project {
-            // One in the code folder itself.
-            Some(project) if project.path().is_empty() => project.to_string(),
-            Some(project) => project.path().to_string(),
-            None => "outside the code folder".into(),
-        };
+        let project = project_name(session.project.as_ref());
         let (places, saved, color) = whereabouts(session, cx);
         let size = size(session.latest.size);
         let tool = tool_name(session.tool);
         let about = format!("{places}{saved}. {tool}, {project}, {size}, {when}");
-        line.id(SharedString::from(format!("session-{}", session.id)))
+        // Its folder says which project it is.
+        let details = if self.by_folder {
+            format!("· {size} · {when}")
+        } else {
+            format!("· {project} · {size} · {when}")
+        };
+        line.pl(self.left(12.))
+            .id(SharedString::from(format!("session-{}", session.id)))
             .aria_label(format!("{name}: {about}"))
             .test_support()
             .child(tool_icon(session.tool))
@@ -658,12 +797,7 @@ impl Sessions {
                             .whitespace_nowrap()
                             .child(places)
                             .child(div().text_color(color).child(saved))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .child(format!("· {project} · {size} · {when}")),
-                            ),
+                            .child(div().min_w_0().truncate().child(details)),
                     ),
             )
             .child(self.session_buttons(session, cx))
@@ -777,7 +911,7 @@ impl Sessions {
         line.id(SharedString::from(format!("vault-{}", session.id)))
             .aria_label(format!("Vault: {text}"))
             .test_support()
-            .pl(px(40.))
+            .pl(self.left(40.))
             .bg(cx.theme().sidebar)
             .child(div().w(px(130.)).flex_none().child("Vault"))
             .child(div().flex_1().text_xs().text_color(color).child(text))
@@ -898,7 +1032,7 @@ impl Sessions {
         line.id(SharedString::from(format!("machine-{id}")))
             .aria_label(format!("{}: {text}", host.name()))
             .test_support()
-            .pl(px(40.))
+            .pl(self.left(40.))
             .bg(cx.theme().sidebar)
             .child(
                 div()
@@ -970,6 +1104,43 @@ impl Sessions {
             )
             .vertical_scrollbar(&self.scroll)
             .into_any_element()
+    }
+}
+
+/// Sorts sessions, which have the latest first, into their folders.
+fn into_folders(
+    sessions: &mut [Merged],
+    closed: impl Fn(&Option<ProjectKey>) -> bool,
+) -> Vec<Folder> {
+    let mut folders: Vec<Folder> = Vec::new();
+    let mut places = HashMap::new();
+    for session in &*sessions {
+        let at = *places.entry(session.project.clone()).or_insert_with(|| {
+            folders.push(Folder {
+                project: session.project.clone(),
+                sessions: 0,
+                modified: session.latest.modified,
+                open: !closed(&session.project),
+            });
+            folders.len() - 1
+        });
+        folders[at].sessions += 1;
+    }
+    // Those can't go anywhere.
+    folders.sort_by_key(|folder| folder.project.is_none());
+    let order = folders.iter().enumerate();
+    let places: HashMap<_, _> = order.map(|(at, f)| (f.project.clone(), at)).collect();
+    // Keeps the latest first within each.
+    sessions.sort_by_key(|session| places[&session.project]);
+    folders
+}
+
+fn project_name(project: Option<&ProjectKey>) -> String {
+    match project {
+        // One in the code folder itself.
+        Some(project) if project.path().is_empty() => project.to_string(),
+        Some(project) => project.path().to_string(),
+        None => "outside the code folder".into(),
     }
 }
 
@@ -1067,7 +1238,15 @@ impl Render for Sessions {
                         .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
                 ),
         )
-        .child(self.filters(cx))
+        .child(
+            div()
+                .flex()
+                .items_start()
+                .justify_between()
+                .gap_3()
+                .child(self.filters(cx))
+                .child(self.layout_buttons(cx)),
+        )
         .children(self.problems(cx))
         .when_some(self.outcome.clone(), |page, (text, worked)| {
             let color = if worked {
@@ -1078,5 +1257,59 @@ impl Render for Sessions {
             page.child(status_line("outcome", text, color))
         })
         .child(self.list(cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folders_have_the_latest_first_and_those_outside_last() {
+        let listed = |id: u32, project: Option<&str>, modified| Listed {
+            tool: Tool::Claude,
+            id: SessionId::new(&format!("0b5e3c0e-7a51-4a55-9d3b-{id:012}")).unwrap(),
+            project: project.map(|path| ProjectKey::new("code", path).unwrap()),
+            path: None,
+            title: Some(id.to_string()),
+            modified,
+            size: 1,
+            in_git: None,
+            automated: false,
+            branch: None,
+            other_branch: None,
+            state: SessionState::OnlyHere,
+        };
+        let sessions = [
+            listed(1, Some("a"), 10),
+            listed(2, None, 50),
+            listed(3, Some("b"), 40),
+            listed(4, Some("a"), 30),
+            listed(5, Some("b"), 20),
+        ];
+        let mut found = merge([(&Connection::ThisMachine, &sessions[..])]);
+        let b = ProjectKey::new("code", "b").unwrap();
+        let folders = into_folders(&mut found, |project| project.as_ref() == Some(&b));
+        let folders: Vec<_> = folders
+            .iter()
+            .map(|f| {
+                (
+                    project_name(f.project.as_ref()),
+                    f.sessions,
+                    f.modified,
+                    f.open,
+                )
+            })
+            .collect();
+        assert_eq!(
+            folders,
+            [
+                ("b".into(), 2, 40, false),
+                ("a".into(), 2, 30, true),
+                ("outside the code folder".into(), 1, 50, true),
+            ]
+        );
+        let titles = found.iter().map(|s| s.latest.title.as_deref().unwrap());
+        assert_eq!(titles.collect::<Vec<_>>(), ["3", "5", "4", "1", "2"]);
     }
 }

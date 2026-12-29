@@ -584,6 +584,42 @@ async fn a_session_is_saved_even_when_it_cannot_be_sent(cx: &mut TestAppContext)
 }
 
 #[gpui_kit::test]
+async fn sessions_are_in_folders_that_close(cx: &mut TestAppContext) {
+    let opened = open(cx, Some(MACHINES)).await;
+    let shown = |opened: &Opened, cx: &mut TestAppContext| {
+        let mut shown = (false, false);
+        opened.act(cx, |window, _| {
+            let there = |id: String| window.try_find(id).is_some();
+            shown = (there("folder-app".into()), there(format!("session-{HERE}")));
+        });
+        shown
+    };
+    assert_eq!(shown(&opened, cx), (true, true));
+    opened.click(cx, "folder-app");
+    assert_eq!(shown(&opened, cx), (true, false));
+
+    // Searching looks in closed ones too, which are closed again after.
+    opened.type_in(cx, "find-session", "totals");
+    assert_eq!(shown(&opened, cx), (true, true));
+    opened.act(cx, |window, cx| {
+        window.press("secondary-a", cx);
+        window.press("backspace", cx);
+    });
+    assert_eq!(shown(&opened, cx), (true, false));
+
+    opened.click(cx, "toggle-folders");
+    assert_eq!(shown(&opened, cx), (true, true));
+    opened.click(cx, "toggle-folders");
+    assert_eq!(shown(&opened, cx), (true, false));
+
+    // One list has no folders to be closed.
+    opened.click(cx, "by-folder");
+    assert_eq!(shown(&opened, cx), (false, true));
+    opened.click(cx, "by-folder");
+    assert_eq!(shown(&opened, cx), (true, false));
+}
+
+#[gpui_kit::test]
 async fn sessions_wait_for_a_vault(cx: &mut TestAppContext) {
     let opened = open(cx, None).await;
     opened.click(cx, "sessions-page");
