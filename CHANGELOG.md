@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.6](https://github.com/jakeklassen/carryon/compare/v0.1.5...v0.1.6) - 2026-12-29
+
+### Added
+
+- save picked sessions to the vault, with icons for each session's buttons
+
+### Fixed
+
+- drop the ellipses from buttons, tooltips and progress
+- show a disabled trash can for a session that is only in the vault
+- leave no gap among a session's buttons
+
 ## [0.1.5](https://github.com/jakeklassen/carryon/compare/v0.1.4...v0.1.5) - 2026-12-29
 
 ### Added
