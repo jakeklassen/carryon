@@ -1218,7 +1218,8 @@ impl Sessions {
                             .text_xs()
                             .text_color(muted)
                             .whitespace_nowrap()
-                            .child(places)
+                            // Even an empty one would push the rest along.
+                            .when(!places.is_empty(), |line| line.child(places))
                             .child(div().text_color(color).child(saved))
                             .child(div().min_w_0().truncate().child(details)),
                     ),
@@ -1275,19 +1276,24 @@ impl Sessions {
             && !session.is_current_on(&here);
         let shown = self.open.as_ref() == Some(id);
         let (open, deleting) = (shown && !self.deleting, shown && self.deleting);
-        let trash = (!session.copies.is_empty()).then(|| {
+        let nowhere = session.copies.is_empty();
+        let trash = {
             let id = id.clone();
             Button::new(SharedString::from(format!("ask-delete-{id}")))
                 .icon(trash_icon())
                 .ghost()
-                .tooltip("Delete…")
+                .tooltip(if nowhere {
+                    "Not on any machine. Carryon can't delete from the vault yet"
+                } else {
+                    "Delete…"
+                })
                 .accessibility_label("Delete…")
-                .disabled(busy)
+                .disabled(busy || nowhere)
                 .selected(deleting)
                 .on_click(cx.listener(move |this, _, _, cx| this.toggle(&id, true, cx)))
-        });
+        };
         if session.project.is_none() {
-            return div().flex_none().children(trash).into_any_element();
+            return div().flex_none().child(trash).into_any_element();
         }
         let button =
             |name: &str| Button::new(SharedString::from(format!("{name}-{id}"))).disabled(busy);
@@ -1332,7 +1338,7 @@ impl Sessions {
             .gap_1()
             .child(place(bring.or(copy)))
             .child(send)
-            .child(place(trash))
+            .child(place(Some(trash)))
             .into_any_element()
     }
 
