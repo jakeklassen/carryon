@@ -80,13 +80,19 @@ vault first. A renamed session therefore travels with its next message.
 ### When a session has diverged
 
 This should be rare: it means continuing on one machine without pulling first.
-Carryon never merges. It shows when the copies split and what each side added,
-then offers:
+Carryon never merges. It shows when something was last said in each copy, how
+large it is and which is the newest, then offers:
 
 1. **Keep both** (default): the second copy becomes a new session with its own
    ID.
-2. **Use this host's** or **use the vault's**: the other copy stays in the
-   vault's history.
+2. **Use this** or **use the vault's**: the other copy stays in the vault.
+   Choosing an older copy over a newer one takes a second click.
+3. **Set aside** (Codex, for an older copy): it is kept in the vault and stays
+   where it is, but Carryon stops asking about it.
+
+A copy that went its own way isn't a conflict once the vault has all of it and
+the current one is newer. The dates come from the lines inside: a file's own
+date changes when it is copied.
 
 ## Safety rules
 
@@ -241,7 +247,8 @@ fragile, so WSL and SSH hosts need a small program, `~/.carryon/bin/carryon-help
 - **Hosts**: add, verify, edit roots.
 - **Vault**: location, space used, history and restore.
 
-State refreshes when the app opens or gets focus, and on demand. Syncing is
+State refreshes when the app opens, when the window gets focus after half a
+minute or more, and on demand. Getting focus never starts a WSL distro. Syncing is
 manual at first.
 
 On Windows, GPUI's platform layer is patched so what is behind the window
@@ -300,5 +307,7 @@ holds for Codex too, except:
 
 Left out for now: a fork, whose start stays in the session it was forked from,
 can't be saved. Subagents, which are sessions of their own, aren't listed or
-copied. The session's name in Codex doesn't travel. Codex notes the Git branch
+copied. Codex keeps a session's name in its own database,
+which Carryon doesn't touch, so Codex doesn't show it on another machine. The
+vault has it, and Carryon shows it from there. Codex notes the Git branch
 only when a session starts, so there is no branch warning.

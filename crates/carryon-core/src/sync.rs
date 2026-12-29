@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     Error, Result,
     session::{LocalFile, LocalSession, SessionId, Staged, TRANSCRIPT, Tool, read_at},
-    transcript::is_conversation,
+    transcript::{is_conversation, last_said},
     vault::{FileEntry, Revision, VaultSession, hash, piece_len},
 };
 
@@ -28,6 +28,23 @@ pub enum SessionState {
     /// Both continued from the same point. The user chooses.
     Diverged,
 }
+
+/// What tells the two copies of a diverged session apart.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Apart {
+    /// When something was last said here, in seconds since 1970.
+    pub said: Option<u64>,
+    /// The same for the vault's copy.
+    pub vault_said: Option<u64>,
+    /// The size of the vault's copy.
+    pub vault_size: u64,
+    /// Whether this copy is the older one, and the vault has all of it beside
+    /// the current one. There is nothing left to choose then.
+    pub settled: bool,
+}
+
+/// How many of the latest revisions to look for this host's copy in.
+const LOOK_BACK: usize = 10;
 
 /// Whether Claude or Codex has the session open on this host. It would keep
 /// adding to a copy it no longer matches, so an open session is never replaced.
@@ -352,12 +369,20 @@ impl<'a> Comparison<'a> {
         self.replace_local(activity)
     }
 
-    /// Settles a diverged session with this host's copy. The vault's stays in
-    /// its earlier revisions.
+    /// Settles a diverged session with this host's copy. The vault's is kept
+    /// beside it, so hosts that still have that one know it isn't lost.
     pub fn use_this_hosts(self) -> Result<()> {
         self.require(&[SessionState::Diverged])?;
         let revision = self.upload(false)?;
+        self.vault.save(&self.revision)?;
         self.vault.commit(self.base, &revision)
+    }
+
+    /// Settles a diverged session without changing either copy: this host's is
+    /// kept in the vault, beside the current one.
+    pub fn set_aside(self) -> Result<()> {
+        self.require(&[SessionState::Diverged])?;
+        self.vault.save(&self.upload(true)?)
     }
 
     /// Settles a diverged session with the vault's copy. This host's is saved
@@ -423,8 +448,99 @@ impl<'a> Comparison<'a> {
         }
         let mut added = compare(&copy, self.vault.beside(&id))?;
         added.in_git = self.revision.in_git;
+        added.revision.title.clone_from(&self.revision.title);
         added.push()?;
         Ok(id)
+    }
+
+    /// The name the vault has for the session, when Codex has none here.
+    pub fn name_in_vault(&self) -> Option<&str> {
+        self.revision.title().filter(|_| self.local.lacks_name())
+    }
+
+    /// What to choose between, if the session diverged.
+    pub fn apart(&self) -> Result<Option<Apart>> {
+        if self.state != SessionState::Diverged {
+            return Ok(None);
+        }
+        let mut said = None;
+        if let Some(file) = self.files.get(TRANSCRIPT) {
+            let len = piece_len(file.len);
+            let mut end = vec![0; len];
+            read_at(
+                &mut file.open()?,
+                file.len - len as u64,
+                &mut end,
+                &file.path,
+            )?;
+            said = last_said(&end);
+        }
+        let mut vault_said = None;
+        if let Some(entry) = self.revision.files.get(TRANSCRIPT) {
+            // The last piece can be a short one.
+            for piece in entry.pieces.iter().rev().take(2) {
+                vault_said = last_said(&self.vault.read_piece(piece)?);
+                if vault_said.is_some() {
+                    break;
+                }
+            }
+        }
+        Ok(Some(Apart {
+            said,
+            vault_said,
+            vault_size: self.revision.size(),
+            settled: said <= vault_said && self.is_kept()?,
+        }))
+    }
+
+    /// Whether the vault has everything in this host's copy, though it isn't
+    /// the current one.
+    fn is_kept(&self) -> Result<bool> {
+        let mut hashes = Hashes::new();
+        for name in self.vault.saved()? {
+            if self.is_in(&self.vault.saved_revision(&name)?, &mut hashes)? {
+                return Ok(true);
+            }
+        }
+        let numbers = self.vault.revisions()?;
+        for number in numbers.into_iter().rev().take(LOOK_BACK) {
+            if number != self.base && self.is_in(&self.vault.revision(number)?, &mut hashes)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether `revision` has all that is here, apart from what a transcript
+    /// gains by being opened.
+    fn is_in(&self, revision: &Revision, hashes: &mut Hashes) -> Result<bool> {
+        for (name, file) in &self.files {
+            let Some(entry) = revision.files.get(name) else {
+                return Ok(false);
+            };
+            let mut handle = file.open()?;
+            let mut at = 0;
+            for piece in &entry.pieces {
+                if at + piece.len > file.len {
+                    return Ok(false);
+                }
+                let part = (name.clone(), at, piece.len);
+                if !hashes.contains_key(&part) {
+                    let mut content = vec![0; piece_len(piece.len)];
+                    read_at(&mut handle, at, &mut content, &file.path)?;
+                    hashes.insert(part.clone(), hash(&content));
+                }
+                if hashes[&part] != piece.hash {
+                    return Ok(false);
+                }
+                at += piece.len;
+            }
+            let more = at < file.len;
+            if more && (name != TRANSCRIPT || conversation_here(file, &mut handle, at, file.len)?) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn require(&self, allowed: &[SessionState]) -> Result<()> {
@@ -492,7 +608,9 @@ impl<'a> Comparison<'a> {
             revision.files.insert(name.clone(), entry);
             if name == TRANSCRIPT {
                 let about = self.local.about(file)?;
-                revision.title = about.title;
+                // Better than what it was first asked.
+                let known = self.name_in_vault().map(Into::into);
+                revision.title = known.or(about.title);
                 revision.branch = about.branch;
                 revision.modified = file.modified_seconds();
             }
@@ -557,6 +675,10 @@ impl<'a> Comparison<'a> {
         Ok(())
     }
 }
+
+/// Of parts of this host's files, by name, start and length, so that looking
+/// through many revisions reads each part once.
+type Hashes = BTreeMap<(String, u64, u64), String>;
 
 /// Writes text with one session ID in place of another. They are as long, so
 /// everything stays where it was.

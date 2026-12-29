@@ -132,6 +132,10 @@ pub fn run(
             host.compare(target)?.use_this_hosts()?;
             Ok(Answer::Synced)
         }
+        Task::SetAside(target) => {
+            host.compare(target)?.set_aside()?;
+            Ok(Answer::Synced)
+        }
         Task::Pull(target) => {
             let activity = host.homes.activity(target)?;
             host.compare(target)?.pull(activity)?;
@@ -310,6 +314,8 @@ impl Host<'_> {
             let project = path.as_ref().and_then(|path| self.roots.project_at(path));
             let mut state = SessionState::OnlyHere;
             let mut branch = found.branch.clone();
+            let mut title = found.title;
+            let mut apart = None;
             let mut saved_too = false;
             // Only a session that is in both places takes reading to compare.
             if let Some(project) = &project
@@ -321,6 +327,10 @@ impl Host<'_> {
                 let comparison =
                     compare(&local, self.vault.session(found.tool, project, &found.id))?;
                 state = comparison.state();
+                apart = comparison.apart()?;
+                if let Some(name) = comparison.name_in_vault() {
+                    title = Some(name.into());
+                }
                 saved_too = true;
                 if matches!(
                     state,
@@ -340,7 +350,7 @@ impl Host<'_> {
                 id: found.id,
                 project,
                 path,
-                title: found.title,
+                title,
                 modified: found.modified,
                 size: found.len,
                 in_git,
@@ -349,6 +359,7 @@ impl Host<'_> {
                 empty: found.empty,
                 branch,
                 other_branch,
+                apart,
                 state,
             });
         }
@@ -381,6 +392,7 @@ impl Host<'_> {
                         .path_of(&project)
                         .filter(|path| Path::new(path).is_dir())
                         .and_then(|path| self.other_branch(&path, revision.branch())),
+                    apart: None,
                     state: SessionState::OnlyInVault,
                 });
             }

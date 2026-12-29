@@ -27,6 +27,17 @@ pub fn distros() -> io::Result<Vec<String>> {
     }
 }
 
+/// Whether `distro` is running. Asking doesn't start it, and almost anything
+/// else would.
+pub fn is_running(distro: &str) -> bool {
+    let mut list = command();
+    list.args(["--list", "--running", "--quiet"]);
+    // It fails when none are.
+    command::run(list, "", Duration::from_secs(15)).is_ok_and(|output| {
+        output.status.success() && parse(&output.stdout).iter().any(|name| name == distro)
+    })
+}
+
 /// Docker Desktop's distros are its own machinery, not somewhere to work.
 fn parse(list: &str) -> Vec<String> {
     list.lines()

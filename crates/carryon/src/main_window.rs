@@ -185,6 +185,12 @@ impl MainWindow {
             None => Page::Vault,
         };
         cx.observe_global::<Updates>(|_, cx| cx.notify()).detach();
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() && this.page == Page::Sessions {
+                this.sessions.update(cx, Sessions::come_back);
+            }
+        })
+        .detach();
         let sessions = cx.new(|cx| Sessions::new(backend.clone(), window, cx));
         let mut this = Self {
             backend,

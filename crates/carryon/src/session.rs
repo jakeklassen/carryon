@@ -110,8 +110,8 @@ const SETTLE: [Action; 3] = [
     },
     Action {
         id: "use-hosts",
-        label: "Use host's",
-        explanation: "Saves this host's copy as the current one. The vault keeps the other",
+        label: "Use this",
+        explanation: "Makes this the current copy. The vault keeps the other",
         done: "the current copy is now the one from",
         failed: "Couldn't settle",
         task: Task::UseThisHosts,
@@ -127,20 +127,52 @@ const SETTLE: [Action; 3] = [
 ];
 
 /// For Codex, which would mix a replaced copy up with the old one.
-const SETTLE_CODEX: [Action; 2] = [
+const SETTLE_CODEX: [Action; 3] = [
     Action {
         explanation: "This host keeps its own copy, and the vault's becomes a new session here",
         ..SETTLE[0]
     },
     SETTLE[1],
+    SET_ASIDE,
 ];
+
+/// For an older copy that can't be replaced.
+const SET_ASIDE: Action = Action {
+    id: "set-aside",
+    label: "Set aside",
+    explanation: "Keeps this copy in the vault as an older one, and stops asking about it",
+    done: "the vault keeps the older copy from",
+    failed: "Couldn't settle",
+    task: Task::SetAside,
+};
+
+impl Action {
+    /// What to ask before settling with an older copy, and what to call that.
+    /// `None` when it isn't older.
+    pub(crate) fn warning(self, copy: &Listed, last: Option<u64>) -> Option<[&'static str; 2]> {
+        let apart = copy.apart.as_ref()?;
+        match self.id {
+            "use-hosts" if apart.said < last => {
+                Some(["Another copy is newer. Use this one anyway?", "Use older"])
+            }
+            "use-vaults" if apart.vault_said < apart.said => {
+                Some(["This is newer than the vault's. Replace it?", "Use older"])
+            }
+            _ => None,
+        }
+    }
+}
 
 /// What settles a session that has new work in more than one place, on a
 /// machine with `session`.
 pub(crate) fn ways_to_settle(session: &Listed) -> &'static [Action] {
     match session.state {
         SessionState::OnlyHere | SessionState::ChangesToPush => &[SAVE],
-        SessionState::Diverged if session.tool == Tool::Codex => &SETTLE_CODEX,
+        SessionState::Diverged if session.tool == Tool::Codex => match &session.apart {
+            Some(apart) if apart.said <= apart.vault_said => &SETTLE_CODEX,
+            // It isn't the older one, or its helper is too old to say.
+            _ => &SETTLE_CODEX[..2],
+        },
         SessionState::Diverged => &SETTLE,
         SessionState::OnlyInVault | SessionState::UpdateAvailable | SessionState::UpToDate => &[],
     }
@@ -240,6 +272,7 @@ mod tests {
                 empty: false,
                 branch: None,
                 other_branch: None,
+                apart: None,
                 state: SessionState::Diverged,
             };
             ways_to_settle(&session)

@@ -23,7 +23,7 @@ use carryon::{
 use carryon_core::{
     path::ProjectKey,
     session::{SessionId, Tool},
-    sync::{Progress, SessionState},
+    sync::{Apart, Progress, SessionState},
 };
 use carryon_helper::{Answer, Listed, Task, protocol::Place};
 use carryon_hosts::{
@@ -42,6 +42,8 @@ struct Session {
     listed: Listed,
     copies: Vec<(&'static str, SessionState)>,
     in_vault: bool,
+    /// The machines whose older copy is set aside.
+    aside: Vec<String>,
 }
 
 struct MadeUp(Mutex<Vec<Session>>);
@@ -54,6 +56,7 @@ fn sessions() -> Vec<Session> {
     let mut add = |project: &str, title: &str, tool, ago, size, copies: &[_]| {
         let id = format!("0b5e3c0e-7a51-4a55-9d3b-{:012}", made.len());
         made.push(Session {
+            aside: Vec::new(),
             in_vault: copies.iter().all(|(_, state)| *state != OnlyHere),
             listed: Listed {
                 tool,
@@ -69,6 +72,7 @@ fn sessions() -> Vec<Session> {
                 empty: false,
                 branch: Some("main".into()),
                 other_branch: None,
+                apart: None,
                 state: OnlyHere,
             },
             copies: copies.to_vec(),
@@ -106,6 +110,14 @@ fn sessions() -> Vec<Session> {
         3 * HOUR,
         31,
         &[("laptop", Diverged)],
+    );
+    add(
+        shop,
+        "Rename the product pages",
+        Codex,
+        150 * MINUTE,
+        132,
+        &[(HERE, Diverged), ("laptop", UpToDate)],
     );
     add(shop, FAILS, Claude, 4 * HOUR, 6, &[("server", OnlyHere)]);
     for n in 1..=12 {
@@ -181,6 +193,10 @@ impl Backend for MadeUp {
         Vec::new()
     }
 
+    fn is_awake(&self, _: &Connection) -> bool {
+        true
+    }
+
     fn verify(&self, host: &Host) -> Report {
         let mut report = good();
         report.helper = (host.connection != Connection::ThisMachine).then_some(HelperStatus {
@@ -219,8 +235,21 @@ impl Backend for MadeUp {
                         Some((_, state)) => *state,
                         None => session.in_vault.then_some(SessionState::OnlyInVault)?,
                     };
+                    // This machine's is the older one, and the laptop's isn't.
+                    let last = session.listed.modified;
+                    let (said, vault_said) = match name {
+                        HERE => (last - 120 * HOUR, last),
+                        _ => (last, last - 120 * HOUR),
+                    };
+                    let apart = (state == SessionState::Diverged).then(|| Apart {
+                        said: Some(said),
+                        vault_said: Some(vault_said),
+                        vault_size: session.listed.size,
+                        settled: session.aside.iter().any(|on| on == name),
+                    });
                     Some(Listed {
                         state,
+                        apart,
                         ..session.listed.clone()
                     })
                 });
@@ -240,6 +269,16 @@ impl Backend for MadeUp {
                 }
                 sessions.retain(|s| s.in_vault || !s.copies.is_empty());
                 return Ok(Answer::Deleted);
+            }
+            Task::SetAside(target) => {
+                let mut sessions = self.0.lock().unwrap();
+                for made in sessions
+                    .iter_mut()
+                    .filter(|s| s.listed.id == target.session)
+                {
+                    made.aside.push(name.into());
+                }
+                return Ok(Answer::Synced);
             }
             Task::Push(target)
             | Task::Pull(target)

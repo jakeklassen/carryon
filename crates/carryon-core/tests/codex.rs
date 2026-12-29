@@ -172,6 +172,89 @@ fn a_conflict_never_replaces_the_copy_here() {
     assert_eq!(saved.len(), 2, "the vault knows which project it is for");
 }
 
+/// Something said at `minute`.
+fn said_at(minute: u32, text: &str) -> String {
+    let time = format!("{{\"timestamp\":\"1970-01-01T00:{minute:02}:00Z\",");
+    said(text).replacen('{', &time, 1)
+}
+
+#[test]
+fn an_older_copy_is_settled_once_the_vault_has_it() {
+    let dir = TempDir::new().unwrap();
+    let vault = vault_in(&dir);
+    let (pc, mac) = (Host::new(), Host::new());
+    let start = START.to_string() + &said_at(1, "one");
+    let (newer, older) = (
+        start.clone() + &said_at(3, "pc"),
+        start.clone() + &said_at(2, "mac"),
+    );
+    let apart = |host: &Host| host.compare(&vault).apart().unwrap();
+    pc.write(&newer);
+    pc.compare(&vault).push().unwrap();
+    mac.write(&older);
+    let on_mac = apart(&mac).unwrap();
+    assert_eq!((on_mac.said, on_mac.vault_said), (Some(120), Some(180)));
+    assert_eq!(on_mac.vault_size, newer.len() as u64);
+    assert!(!on_mac.settled, "the vault doesn't have it");
+    assert_eq!(apart(&pc), None);
+
+    mac.compare(&vault).set_aside().unwrap();
+    assert!(apart(&mac).unwrap().settled);
+    assert_eq!(mac.text(), older);
+    assert_eq!(pc.compare(&vault).state(), SessionState::UpToDate);
+    // Opening it adds nothing worth asking about. Continuing it does.
+    mac.write(&(older.clone() + OPENED));
+    assert!(apart(&mac).unwrap().settled);
+    mac.write(&(older.clone() + &said_at(2, "more")));
+    assert!(!apart(&mac).unwrap().settled);
+
+    // The older one takes over. The vault keeps the newer one, but it would be
+    // wrong to call that settled.
+    mac.write(&older);
+    mac.compare(&vault).use_this_hosts().unwrap();
+    let on_pc = apart(&pc).unwrap();
+    assert_eq!((on_pc.said, on_pc.vault_said), (Some(180), Some(120)));
+    assert!(!on_pc.settled);
+    // And back.
+    pc.compare(&vault).use_this_hosts().unwrap();
+    assert!(apart(&mac).unwrap().settled);
+}
+
+#[test]
+fn a_name_is_not_lost_where_codex_has_none() {
+    let dir = TempDir::new().unwrap();
+    let vault = vault_in(&dir);
+    let (pc, mac) = (Host::new(), Host::new());
+    let project = ProjectKey::new("code", "app").unwrap();
+    let id = SessionId::new(ID).unwrap();
+    let title = || {
+        let saved = vault.session(Tool::Codex, &project, &id);
+        saved.current().unwrap().1.title().map(String::from)
+    };
+    let name = |host: &Host, name: &str| {
+        let line = format!("{{\"id\":\"{ID}\",\"thread_name\":\"{name}\"}}\n");
+        fs::write(host.0.path().join("session_index.jsonl"), line).unwrap();
+    };
+    let text = START.to_string() + &said("one");
+    pc.write(&text);
+    name(&pc, "The shop");
+    pc.compare(&vault).push().unwrap();
+    assert_eq!(title().as_deref(), Some("The shop"));
+
+    mac.compare(&vault).pull(Activity::Closed).unwrap();
+    assert_eq!(mac.compare(&vault).name_in_vault(), Some("The shop"));
+    assert_eq!(pc.compare(&vault).name_in_vault(), None, "it has its own");
+    mac.write(&(text.clone() + &said("two")));
+    mac.compare(&vault).push().unwrap();
+    assert_eq!(title().as_deref(), Some("The shop"));
+
+    // Unless it gets another one there.
+    name(&mac, "The new shop");
+    mac.write(&(text + &said("two") + &said("three")));
+    mac.compare(&vault).push().unwrap();
+    assert_eq!(title().as_deref(), Some("The new shop"));
+}
+
 #[test]
 fn a_fork_is_not_saved_without_what_it_was_forked_from() {
     let dir = TempDir::new().unwrap();

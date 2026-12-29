@@ -12,6 +12,8 @@ use carryon_hosts::{
 pub trait Backend: Send + Sync {
     /// The WSL distros on this machine.
     fn distros(&self) -> Vec<String>;
+    /// Whether asking `on` something wouldn't start it up.
+    fn is_awake(&self, on: &Connection) -> bool;
     fn verify(&self, host: &Host) -> Report;
     fn verify_vault(&self, host: &Host, path: &str) -> Report;
     fn install_helper(&self, on: &Connection, target: &'static str) -> Result<(), HelperError>;
@@ -31,6 +33,13 @@ impl Backend for RealMachines {
     fn distros(&self) -> Vec<String> {
         // Without WSL working there is nothing to suggest.
         wsl::distros().unwrap_or_default()
+    }
+
+    fn is_awake(&self, on: &Connection) -> bool {
+        match on {
+            Connection::Wsl { distro } => wsl::is_running(distro),
+            Connection::ThisMachine | Connection::Ssh { .. } => true,
+        }
     }
 
     fn verify(&self, host: &Host) -> Report {

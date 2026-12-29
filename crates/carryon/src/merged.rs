@@ -34,14 +34,17 @@ pub(crate) enum Newest {
     Conflict,
 }
 
+/// Whether a copy went its own way, but is the older one and is kept in the
+/// vault, so that there is nothing left to choose.
+pub(crate) fn is_settled(copy: &Listed) -> bool {
+    copy.state == SessionState::Diverged && copy.apart.as_ref().is_some_and(|apart| apart.settled)
+}
+
 impl Merged {
     pub(crate) fn newest(&self) -> Newest {
         let is = |state| move |(_, copy): &&(Connection, Listed)| copy.state == state;
-        if self
-            .copies
-            .iter()
-            .any(|copy| is(SessionState::Diverged)(&copy))
-        {
+        let mut copies = self.copies.iter();
+        if copies.any(|(_, copy)| copy.state == SessionState::Diverged && !is_settled(copy)) {
             return Newest::Conflict;
         }
         let mut ahead = self.copies.iter().filter(is(SessionState::ChangesToPush));
@@ -74,6 +77,23 @@ impl Merged {
                 .is_some_and(|copy| copy.state == SessionState::UpToDate),
             Newest::Conflict => false,
         }
+    }
+
+    /// When something was last said in the vault's copy, and its size, if that
+    /// is known because another copy diverged from it.
+    pub(crate) fn vaults_copy(&self) -> Option<(Option<u64>, u64)> {
+        let mut apart = self.copies.iter().filter_map(|(_, c)| c.apart.as_ref());
+        apart
+            .next()
+            .map(|apart| (apart.vault_said, apart.vault_size))
+    }
+
+    /// When something was last said in any of the copies of a conflict.
+    pub(crate) fn last_said(&self) -> Option<u64> {
+        let apart = self.copies.iter().filter_map(|(_, c)| c.apart.as_ref());
+        apart
+            .flat_map(|apart| [apart.said, apart.vault_said])
+            .max()?
     }
 
     /// Whether there is something to save, and no choice to make first.
@@ -135,7 +155,9 @@ pub(crate) fn merge<'a>(
             });
             let merged = &mut all[at];
             merged.in_vault |= session.state != SessionState::OnlyHere;
-            if session.modified > merged.latest.modified {
+            // An older copy says the least about it, however new its file is.
+            let rank = |session: &Listed| (!is_settled(session), session.modified);
+            if rank(session) > rank(&merged.latest) {
                 merged.latest = session.clone();
             }
             // Every machine lists what only the vault has.
@@ -150,6 +172,8 @@ pub(crate) fn merge<'a>(
 
 #[cfg(test)]
 mod tests {
+    use carryon_core::sync::Apart;
+
     use super::*;
 
     fn on(name: &str) -> Connection {
@@ -171,6 +195,7 @@ mod tests {
             empty: false,
             branch: Some("feat/42".into()),
             other_branch: None,
+            apart: None,
             state,
         }
     }
@@ -215,6 +240,35 @@ mod tests {
         assert_eq!(two.newest(), Newest::Conflict);
         let split = one(&[("wsl", UpToDate, 5), ("mac", Diverged, 9)]);
         assert_eq!(split.newest(), Newest::Conflict);
+    }
+
+    #[test]
+    fn an_older_copy_the_vault_has_is_no_conflict() {
+        let copy = |said, vault_said, settled, modified| Listed {
+            title: Some(format!("From {modified}")),
+            apart: Some(Apart {
+                said: Some(said),
+                vault_said: Some(vault_said),
+                vault_size: 7,
+                settled,
+            }),
+            ..listed(SessionState::Diverged, modified)
+        };
+        let both = |older: Listed| {
+            let current = listed(SessionState::UpToDate, 5);
+            merge([(&on("wsl"), &[older][..]), (&on("pc"), &[current][..])]).remove(0)
+        };
+        let apart = both(copy(10, 20, false, 9));
+        assert_eq!(apart.newest(), Newest::Conflict);
+        assert_eq!(apart.last_said(), Some(20));
+        assert_eq!(apart.vaults_copy(), Some((Some(20), 7)));
+
+        let settled = both(copy(10, 20, true, 9));
+        assert_eq!(settled.newest(), Newest::Vault);
+        assert!(settled.is_current_on(&on("pc")));
+        assert!(!settled.is_current_on(&on("wsl")));
+        // Its file is newer, but what is in it isn't.
+        assert_eq!(settled.latest.title.as_deref(), Some("Add order totals"));
     }
 
     #[test]

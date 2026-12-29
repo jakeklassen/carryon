@@ -4,7 +4,7 @@
 use carryon_core::{
     path::ProjectKey,
     session::{SessionId, Tool},
-    sync::SessionState,
+    sync::{Apart, SessionState},
 };
 use serde::{Deserialize, Serialize};
 
@@ -16,7 +16,7 @@ pub const PROTOCOL: u32 = 3;
 /// has an older one that is worth updating. Comparing the files wouldn't do:
 /// they differ between machines that built them from the same source.
 /// `tests/build.rs` notices when this may have been forgotten.
-pub const BUILD: u32 = 6;
+pub const BUILD: u32 = 7;
 
 /// Part of what a helper prints when the app speaks another protocol. Every
 /// version has to print it, for the app to recognize.
@@ -51,6 +51,9 @@ pub enum Task {
     UseThisHosts(Target),
     UseTheVaults(Target),
     KeepBoth(Target),
+    /// Settle it by keeping this host's copy in the vault, beside the current
+    /// one. Helpers before build 7 don't know it.
+    SetAside(Target),
     /// What pulling a session of this project here would find. Helpers before
     /// build 2 don't know it.
     Look(ProjectKey),
@@ -145,6 +148,9 @@ pub struct Listed {
     /// here. Only for one that is in the vault. Older helpers don't say.
     #[serde(default)]
     pub other_branch: Option<OtherBranch>,
+    /// Set when the session diverged. Older helpers don't say.
+    #[serde(default)]
+    pub apart: Option<Apart>,
     pub state: SessionState,
 }
 

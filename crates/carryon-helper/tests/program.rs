@@ -289,19 +289,22 @@ fn a_codex_session_goes_to_another_machine_and_back() {
         ..target()
     };
 
+    assert_eq!(pc.list()[0].title.as_deref(), Some("Add totals"));
+    let name = serde_json::json!({"id": ID, "thread_name": "Totals"}).to_string();
+    fs::write(pc.folder.join("codex/session_index.jsonl"), name + "\n").unwrap();
     let listed = pc.list();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].tool, Tool::Codex);
     assert_eq!(listed[0].state, SessionState::OnlyHere);
     assert_eq!(listed[0].project, Some(target().project));
-    assert_eq!(listed[0].title.as_deref(), Some("Add totals"));
+    assert_eq!(listed[0].title.as_deref(), Some("Totals"));
     assert_eq!(pc.ask(Task::Push(target())), Ok(Answer::Synced));
     assert_eq!(pc.list()[0].state, SessionState::UpToDate);
 
     let listed = mac.list();
     assert_eq!(listed[0].tool, Tool::Codex);
     assert_eq!(listed[0].state, SessionState::OnlyInVault);
-    assert_eq!(listed[0].title.as_deref(), Some("Add totals"));
+    assert_eq!(listed[0].title.as_deref(), Some("Totals"));
     let problem = mac.ask(Task::Pull(target())).unwrap_err();
     assert!(problem.contains("Codex hasn't been used"), "{problem}");
     fs::create_dir(mac.folder.join("codex")).unwrap();
@@ -312,6 +315,8 @@ fn a_codex_session_goes_to_another_machine_and_back() {
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].state, SessionState::UpToDate);
     assert_eq!(listed[0].path, Some(app(&mac)));
+    // Codex has no name for it there.
+    assert_eq!(listed[0].title.as_deref(), Some("Totals"));
 
     text += &line("turn_context", serde_json::json!({"cwd": app(&mac)}));
     fs::write(file(&mac), &text).unwrap();
@@ -326,6 +331,22 @@ fn a_codex_session_goes_to_another_machine_and_back() {
     drop(lock);
     assert_eq!(pc.ask(Task::Pull(target())), Ok(Answer::Synced));
     assert_eq!(fs::read_to_string(file(&pc)).unwrap(), text);
+
+    // Continued on both.
+    let said = |minute: u32| {
+        format!(
+            "{{\"timestamp\":\"1970-01-01T00:{minute:02}:00Z\",\"type\":\"event_msg\",\
+             \"payload\":{{\"type\":\"agent_message\"}}}}\n"
+        )
+    };
+    fs::write(file(&mac), text.clone() + &said(2)).unwrap();
+    fs::write(file(&pc), text + &said(1)).unwrap();
+    assert_eq!(mac.ask(Task::Push(target())), Ok(Answer::Synced));
+    let apart = || pc.list().remove(0).apart.unwrap();
+    assert_eq!((apart().said, apart().vault_said), (Some(60), Some(120)));
+    assert!(!apart().settled);
+    assert_eq!(pc.ask(Task::SetAside(target())), Ok(Answer::Synced));
+    assert!(apart().settled);
 }
 
 #[test]

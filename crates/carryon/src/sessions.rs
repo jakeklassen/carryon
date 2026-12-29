@@ -5,7 +5,7 @@ use std::{
     collections::{HashMap, HashSet},
     ops::Range,
     sync::{Arc, Mutex, PoisonError},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use carryon_core::{
@@ -39,7 +39,7 @@ use gpui_kit::{
 
 use crate::{
     backend::Backend,
-    merged::{Key, Merged, Newest, merge},
+    merged::{Key, Merged, Newest, is_settled, merge},
     session::{
         Action, ago, branch_warning, bring_icon, command_icon, continue_command, copy_codex_delete,
         display_title, now, send_icon, size, tool_icon, tool_name, trash_icon, ways_to_settle,
@@ -107,6 +107,9 @@ const CHECK: f32 = 28.;
 /// How long a copied command's button shows that it was copied.
 const COPIED_FOR: Duration = Duration::from_secs(2);
 
+/// How long a list is good for when the user comes back to the window.
+const STALE_AFTER: Duration = Duration::from_secs(30);
+
 /// Tall enough for two lines and a button.
 const ROW: f32 = 52.;
 
@@ -133,6 +136,8 @@ struct Job {
     name: String,
     save_from: Option<Host>,
     send_to: Option<Host>,
+    /// How to bring it there.
+    bring: fn(Target) -> Task,
     target: Target,
     advice: String,
 }
@@ -151,6 +156,8 @@ pub(crate) struct Sessions {
     vault: Option<VaultPlace>,
     /// In the order of `hosts`.
     listings: Vec<Listing>,
+    /// When every machine was last asked.
+    asked: Option<Instant>,
     /// Goes up when the settings change, so late answers are ignored.
     settings: usize,
     /// Latest first, or by folder.
@@ -183,6 +190,8 @@ pub(crate) struct Sessions {
     /// Those of them that can be saved now.
     chosen: Vec<Merged>,
     saving: Option<Saving>,
+    /// Settling with an older copy, once the user confirms it.
+    unsure: Option<(SessionId, Connection, Action)>,
     /// The button whose command was just copied.
     command_copied: Option<String>,
     /// How the last thing went, and whether it worked.
@@ -211,6 +220,7 @@ impl Sessions {
             hosts: Vec::new(),
             vault: None,
             listings: Vec::new(),
+            asked: None,
             settings: 0,
             found: Vec::new(),
             rows: Vec::new(),
@@ -231,6 +241,7 @@ impl Sessions {
             picked: HashSet::new(),
             chosen: Vec::new(),
             saving: None,
+            unsure: None,
             command_copied: None,
             outcome: None,
         }
@@ -255,19 +266,41 @@ impl Sessions {
         self.working.is_some()
     }
 
+    /// Called when the user comes back to the window: another machine may have
+    /// saved something since. Leaves alone what is asleep.
+    pub(crate) fn come_back(&mut self, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        let reading = self.listings.iter().any(|listing| listing.running);
+        let stale = self
+            .asked
+            .is_none_or(|asked| now.duration_since(asked) >= STALE_AFTER);
+        if stale && !reading && self.working.is_none() {
+            self.ask(false, cx);
+        }
+    }
+
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.looked.clear();
+        self.ask(true, cx);
+    }
+
+    /// Asks every machine for its sessions, or only those that are awake.
+    fn ask(&mut self, wake: bool, cx: &mut Context<Self>) {
         let Some(vault) = self.vault.clone() else {
             return;
         };
+        self.asked = Some(cx.background_executor().now());
         for (at, host) in self.hosts.iter().cloned().enumerate() {
             let listing = &mut self.listings[at];
             listing.latest += 1;
             listing.running = true;
             let (number, settings) = (listing.latest, self.settings);
             let (backend, vault) = (self.backend.clone(), vault.clone());
-            let reading = cx
-                .background_executor()
-                .spawn(async move { backend.sync(&host, &vault, Task::List, &|_, _| {}) });
+            let reading = cx.background_executor().spawn(async move {
+                let awake = |on| wake || backend.is_awake(on);
+                (awake(&host.connection) && awake(&vault.host))
+                    .then(|| backend.sync(&host, &vault, Task::List, &|_, _| {}))
+            });
             cx.spawn(async move |this, cx| {
                 let result = reading.await;
                 let _ = this.update(cx, |this, cx| {
@@ -276,6 +309,10 @@ impl Sessions {
                     }
                     let listing = &mut this.listings[at];
                     listing.running = false;
+                    let Some(result) = result else {
+                        cx.notify();
+                        return;
+                    };
                     listing.problem = match result {
                         Ok(Answer::Sessions(sessions)) => {
                             listing.sessions = Some(sessions);
@@ -289,7 +326,6 @@ impl Sessions {
             })
             .detach();
         }
-        self.looked.clear();
         self.arrange(cx);
     }
 
@@ -442,6 +478,7 @@ impl Sessions {
         let shown = self.open.as_ref() == Some(id) && self.deleting == deleting;
         self.open = (!shown).then(|| id.clone());
         self.deleting = deleting;
+        self.unsure = None;
         self.arrange(cx);
     }
 
@@ -457,6 +494,9 @@ impl Sessions {
             Newest::On(on) => self.host(&on).cloned(),
         };
         let send_to = to.and_then(|to| self.host(to)).cloned();
+        let settled = to
+            .and_then(|to| session.copy_on(to))
+            .is_some_and(is_settled);
         let warning = to.and_then(|to| self.other_branch(to, session));
         let advice = warning.map_or_default(|branches| {
             let warning = branch_warning(&branches);
@@ -467,6 +507,12 @@ impl Sessions {
             name: display_title(&session.latest),
             save_from,
             send_to,
+            // The older copy there isn't the start of this one.
+            bring: if settled {
+                Task::UseTheVaults
+            } else {
+                Task::Pull
+            },
             target: Target {
                 tool: session.tool,
                 project,
@@ -523,7 +569,7 @@ impl Sessions {
                 let place = place_name(&to.connection).to_string();
                 say(format!("Sending to {place}"));
                 let tool = job.target.tool;
-                let sent = run(to, Task::Pull(job.target)).await;
+                let sent = run(to, (job.bring)(job.target)).await;
                 outcome = Some(match sent.map_err(|e| explain(&e, tool)) {
                     Ok(_) => (
                         format!("“{name}” is ready to continue on {place}.{}", job.advice),
@@ -713,6 +759,7 @@ impl Sessions {
         ) else {
             return;
         };
+        self.unsure = None;
         self.working = Some((session.id.clone(), "Working".into()));
         self.outcome = None;
         let name = display_title(&session.latest);
@@ -1310,12 +1357,18 @@ impl Sessions {
             .copy_on(&here)
             .filter(|_| session.is_current_on(&here))
             .and_then(|copy| continue_command(copy, cfg!(windows)));
+        let blocked = session.copy_on(&here).is_some_and(cannot_be_replaced);
         let bring = bring.then(|| {
             let session = session.clone();
             button("continue-here")
                 .icon(bring_icon())
                 .ghost()
-                .tooltip("Continue here: saves it if needed, and brings it to this machine")
+                .disabled(busy || blocked)
+                .tooltip(if blocked {
+                    "Codex has an older copy here. Delete that one first"
+                } else {
+                    "Continue here: saves it if needed, and brings it to this machine"
+                })
                 .accessibility_label("Continue here")
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.send(&session, Some(&Connection::ThisMachine), cx);
@@ -1419,8 +1472,14 @@ impl Sessions {
         let theme = cx.theme();
         let (muted, warning, success) = (theme.muted_foreground, theme.warning, theme.success);
         let newest = session.newest();
+        let vaults = session.vaults_copy().filter(|_| newest == Newest::Conflict);
+        let about = vaults.map(|(said, size)| about_copy(said, size, session));
         let (text, color) = match newest {
-            Newest::Conflict => ("Has one of the copies", muted),
+            Newest::Conflict => match &about {
+                Some((text, true)) => (text.as_str(), success),
+                Some((text, false)) => (text.as_str(), muted),
+                None => ("Has one of the copies", muted),
+            },
             Newest::Vault => ("Has the latest", success),
             Newest::On(_) if session.in_vault => ("Has an older copy", warning),
             Newest::On(_) => ("Not saved yet", warning),
@@ -1432,7 +1491,13 @@ impl Sessions {
             .pl(self.left(40. + CHECK))
             .bg(cx.theme().sidebar)
             .child(div().w(px(130.)).flex_none().child("Vault"))
-            .child(div().flex_1().text_xs().text_color(color).child(text))
+            .child(
+                div()
+                    .flex_1()
+                    .text_xs()
+                    .text_color(color)
+                    .child(text.to_string()),
+            )
             .when(unsaved, |row| {
                 let id = SharedString::from(format!("save-{}", session.id));
                 let session = session.clone();
@@ -1460,8 +1525,21 @@ impl Sessions {
         let looked = self.looked(connection, session);
         let other_branch = self.other_branch(connection, session);
         let mut ready = false;
-        let (text, color) = if conflict {
+        let (text, color) = if copy.is_some_and(cannot_be_replaced) {
+            let text = "Has an older copy. Delete it there to bring this one";
+            (text.into(), muted)
+        } else if conflict {
             match copy.map(|copy| copy.state) {
+                Some(SessionState::Diverged) if copy.is_some_and(is_settled) => {
+                    ("Has an older copy".into(), muted)
+                }
+                Some(SessionState::Diverged)
+                    if let Some(copy) = copy
+                        && let Some(apart) = &copy.apart =>
+                {
+                    let (text, newest) = about_copy(apart.said, copy.size, session);
+                    (text, if newest { theme.success } else { danger })
+                }
                 Some(SessionState::Diverged) => (
                     "Continued here and somewhere else. Choose what to keep".into(),
                     danger,
@@ -1470,7 +1548,8 @@ impl Sessions {
                     "New work here too. Save one of them, then settle the other".into(),
                     danger,
                 ),
-                Some(_) => ("Has the vault's copy, or an older one".into(), muted),
+                Some(SessionState::UpToDate) => ("Same as the vault".into(), muted),
+                Some(_) => ("Has an older copy".into(), muted),
                 None => ("Not here".into(), muted),
             }
         } else if current {
@@ -1508,6 +1587,65 @@ impl Sessions {
         (text, color, ready)
     }
 
+    /// What settles a conflict with the copy on a machine, and what to ask
+    /// first once the user picked an older copy.
+    fn settle_buttons(
+        &self,
+        session: &Merged,
+        at: usize,
+        cx: &mut Context<Self>,
+    ) -> (Vec<Button>, Option<&'static str>) {
+        let host = &self.hosts[at];
+        let on = &host.connection;
+        let id = format!("{}-{}", host.name(), session.id);
+        let copy = session.copy_on(on).filter(|copy| !is_settled(copy));
+        let conflict = session.newest() == Newest::Conflict;
+        let Some(copy) = copy.filter(|_| conflict) else {
+            return (Vec::new(), None);
+        };
+        let busy = self.working.is_some();
+        let last = session.last_said();
+        let button = |name: &str| Button::new(SharedString::from(format!("{name}-{id}"))).small();
+        let unsure = self.unsure.as_ref();
+        if let Some((_, _, action)) = unsure.filter(|(id, c, _)| *id == session.id && c == on)
+            && let Some([question, label]) = action.warning(copy, last)
+        {
+            let (session, on, action) = (session.clone(), on.clone(), *action);
+            let sure = button("sure")
+                .danger()
+                .label(label)
+                .disabled(busy)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.settle(&session, &on, action, cx);
+                }));
+            let cancel =
+                button("cancel")
+                    .label("Cancel")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.unsure = None;
+                        cx.notify();
+                    }));
+            return (vec![cancel, sure], Some(question));
+        }
+        let buttons = ways_to_settle(copy).iter().map(|action| {
+            let (session, on, action) = (session.clone(), on.clone(), *action);
+            let ask = action.warning(copy, last).is_some();
+            button(action.id)
+                .label(action.label)
+                .tooltip(action.explanation)
+                .disabled(busy)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if ask {
+                        this.unsure = Some((session.id.clone(), on.clone(), action));
+                        cx.notify();
+                    } else {
+                        this.settle(&session, &on, action, cx);
+                    }
+                }))
+        });
+        (buttons.collect(), None)
+    }
+
     /// One machine, and what can be done with the session there.
     fn machine_row(
         &self,
@@ -1524,20 +1662,11 @@ impl Sessions {
         let conflict = session.newest() == Newest::Conflict;
         let (text, color, ready) = self.machine_note(session, at, cx);
         let busy = self.working.is_some();
-        let settle = copy.filter(|_| conflict).map_or(&[][..], ways_to_settle);
-        let settle: Vec<_> = settle
-            .iter()
-            .map(|action| {
-                let (session, on) = (session.clone(), connection.clone());
-                Button::new(SharedString::from(format!("{}-{id}", action.id)))
-                    .label(action.label)
-                    .tooltip(action.explanation)
-                    .disabled(busy)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.settle(&session, &on, *action, cx);
-                    }))
-            })
-            .collect();
+        let (settle, question) = self.settle_buttons(session, at, cx);
+        let (text, color) = match question {
+            Some(question) => (question.into(), cx.theme().warning),
+            None => (text, color),
+        };
         let windows = cfg!(windows) && *connection == Connection::ThisMachine;
         let resume = copy
             .filter(|_| current)
@@ -1696,6 +1825,25 @@ fn explain(error: &SyncError, tool: Tool) -> String {
     }
 }
 
+/// Whether the latest can't be brought to where this copy is. Codex would mix
+/// the two up.
+fn cannot_be_replaced(copy: &Listed) -> bool {
+    copy.tool == Tool::Codex && is_settled(copy)
+}
+
+/// One of the copies of a conflict: whether it is the newest, how old and how
+/// large.
+fn about_copy(said: Option<u64>, bytes: u64, session: &Merged) -> (String, bool) {
+    let size = size(bytes);
+    let Some(said) = said else {
+        return (size, false);
+    };
+    let newest = Some(said) == session.last_said();
+    let which = if newest { "Newest" } else { "Older" };
+    let when = ago(now().saturating_sub(said));
+    (format!("{which} · {when} · {size}"), newest)
+}
+
 /// Where it is, and whether the vault has it, in that color.
 fn whereabouts(session: &Merged, cx: &App) -> (String, &'static str, Hsla) {
     let theme = cx.theme();
@@ -1843,6 +1991,7 @@ mod tests {
             empty: false,
             branch: None,
             other_branch: None,
+            apart: None,
             state: SessionState::OnlyHere,
         };
         let sessions = [

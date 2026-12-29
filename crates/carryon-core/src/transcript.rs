@@ -236,9 +236,71 @@ pub(crate) fn is_conversation(line: &[u8]) -> bool {
     }
 }
 
+#[derive(Deserialize)]
+struct Timed {
+    timestamp: String,
+}
+
+/// When something was last said, in seconds since 1970, given the end of a
+/// transcript. A file's own date won't do: it changes when the file is copied.
+pub(crate) fn last_said(end: &[u8]) -> Option<u64> {
+    end.rsplit(|byte| *byte == b'\n')
+        .filter(|line| is_conversation(line))
+        .find_map(|line| seconds_at(&serde_json::from_slice::<Timed>(line).ok()?.timestamp))
+}
+
+/// Reads `2026-01-02T03:04:05.678Z`, which both programs write.
+fn seconds_at(time: &str) -> Option<u64> {
+    let (date, clock) = time.strip_suffix('Z')?.split_once('T')?;
+    let numbers = |text: &str, between| {
+        let parts = text.split(between).map(|part| part.parse::<u64>().ok());
+        <[u64; 3]>::try_from(parts.collect::<Option<Vec<_>>>()?).ok()
+    };
+    let [year, month, day] = numbers(date, '-')?;
+    let clock = clock.split_once('.').map_or(clock, |(whole, _)| whole);
+    let [hour, minute, second] = numbers(clock, ':')?;
+    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    // Counted from March, so a leap day is the last of its year.
+    let (year, month) = if month > 2 {
+        (year, month - 3)
+    } else {
+        (year - 1, month + 9)
+    };
+    let days = year * 365 + year / 4 - year / 100 + year / 400 + (month * 153 + 2) / 5 + day - 1;
+    // 719468 days from 1 March of year 0 to 1970.
+    Some((days - 719_468) * 86400 + hour * 3600 + minute * 60 + second)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn times_are_read() {
+        assert_eq!(seconds_at("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(seconds_at("2000-02-29T00:00:00.5Z"), Some(951_782_400));
+        assert_eq!(seconds_at("2026-12-29T17:10:06.603Z"), Some(1_798_564_206));
+        for bad in ["", "2026-12-29", "2026-13-01T00:00:00Z", "2026-1T1:1:1Z"] {
+            assert_eq!(seconds_at(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_what_was_said_has_a_time_that_counts() {
+        let line = |kind: &str, day: u32| {
+            format!(
+                "{{\"type\":\"event_msg\",\"timestamp\":\"1970-01-{day:02}T00:00:00Z\",\
+                 \"payload\":{{\"type\":\"{kind}\"}}}}\n"
+            )
+        };
+        let end = "cut of\n".to_string()
+            + &line("agent_message", 2)
+            + &line("thread_settings_applied", 3);
+        assert_eq!(last_said(end.as_bytes()), Some(86400));
+        assert_eq!(last_said(b""), None);
+    }
 
     #[test]
     fn a_session_someone_opened_is_not_automated() {

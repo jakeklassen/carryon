@@ -264,8 +264,15 @@ impl LocalSession {
         let mut files = self.files.clone();
         if let Files::Codex(rollout) = &mut files {
             rollout.file = None;
+            rollout.title = None;
         }
         Self { files, id }
+    }
+
+    /// Whether Codex has no name for the session here. It keeps names apart
+    /// from the session's file, so they don't come with it.
+    pub(crate) fn lacks_name(&self) -> bool {
+        matches!(&self.files, Files::Codex(Rollout { title: None, .. }))
     }
 
     /// The Codex session whose file is now at `path`.

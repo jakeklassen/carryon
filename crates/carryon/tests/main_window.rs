@@ -11,6 +11,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 
 use carryon::{
@@ -22,7 +23,7 @@ use carryon::{
 use carryon_core::{
     path::ProjectKey,
     session::{SessionId, Tool},
-    sync::{Progress, SessionState},
+    sync::{Apart, Progress, SessionState},
 };
 use carryon_helper::{
     Answer, Listed, OtherBranch, Task,
@@ -33,8 +34,8 @@ use carryon_hosts::{
     VaultPlace, helper::HelperError,
 };
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Entity, SharedString, TestAppContext, Window,
-    WindowOptions, px, size, test::TestWindowExt as _,
+    AnyWindowHandle, App, AppContext as _, Entity, SharedString, TestAppContext, VisualTestContext,
+    Window, WindowOptions, px, size, test::TestWindowExt as _,
 };
 use tempfile::TempDir;
 
@@ -45,6 +46,8 @@ struct MadeUp {
     vault_checks: AtomicUsize,
     /// What was asked for that changes something, and where.
     done: Mutex<Vec<(String, Task)>>,
+    /// Who was asked for its sessions.
+    asked: Mutex<Vec<String>>,
 }
 
 fn report(outcome: Outcome, detail: &str) -> Report {
@@ -61,6 +64,44 @@ fn report(outcome: Outcome, detail: &str) -> Report {
 }
 
 impl MadeUp {
+    /// `older` and `newer` continued the same Codex session, and the vault has
+    /// the one from `newer`.
+    fn split(&self, on: &str, task: Task) -> Answer {
+        let mut done = self.done.lock().unwrap();
+        if matches!(task, Task::Look(_)) {
+            return Answer::Place(Place {
+                path: "~/code/app".into(),
+                exists: true,
+                branch: None,
+            });
+        }
+        if task != Task::List {
+            done.push((on.into(), task));
+            return Answer::Synced;
+        }
+        let settled = done
+            .iter()
+            .any(|(_, task)| matches!(task, Task::SetAside(_)));
+        let copy = Listed {
+            tool: Tool::Codex,
+            ..listed(DIVERGED, SessionState::UpToDate)
+        };
+        Answer::Sessions(vec![if on == "newer" {
+            copy
+        } else {
+            Listed {
+                state: SessionState::Diverged,
+                apart: Some(Apart {
+                    said: Some(60),
+                    vault_said: Some(120),
+                    vault_size: 1,
+                    settled,
+                }),
+                ..copy
+            }
+        }])
+    }
+
     /// A machine with eight sessions. The second can't be saved.
     fn busy(&self, task: Task) -> Result<Answer, SyncError> {
         if let Task::Push(target) = &task {
@@ -96,6 +137,10 @@ impl MadeUp {
 impl Backend for MadeUp {
     fn distros(&self) -> Vec<String> {
         vec!["Ubuntu".into()]
+    }
+
+    fn is_awake(&self, on: &Connection) -> bool {
+        !matches!(on, Connection::Wsl { .. })
     }
 
     fn verify(&self, host: &Host) -> Report {
@@ -146,6 +191,12 @@ impl Backend for MadeUp {
         task: Task,
         _: Progress<'_>,
     ) -> Result<Answer, SyncError> {
+        if task == Task::List {
+            self.asked.lock().unwrap().push(on.name().into());
+        }
+        if ["older", "newer"].contains(&on.name()) {
+            return Ok(self.split(on.name(), task));
+        }
         if on.name() == "gone" {
             return Err(SyncError::NoHelper("gone".into()));
         }
@@ -249,6 +300,7 @@ fn listed(id: &str, state: SessionState) -> Listed {
         empty: false,
         branch: None,
         other_branch: None,
+        apart: None,
         state,
     }
 }
@@ -653,6 +705,71 @@ async fn a_conflict_is_settled_where_it_is(cx: &mut TestAppContext) {
     opened.act(cx, |window, _| {
         assert!(window.try_find("outcome").is_some());
     });
+}
+
+#[gpui_kit::test]
+async fn an_older_copy_only_takes_over_after_a_second_click(cx: &mut TestAppContext) {
+    let settings = r#"{
+        "hosts": [
+            {"connection": {"type": "ssh", "destination": "older"}, "code": "~/code"},
+            {"connection": {"type": "ssh", "destination": "newer"}, "code": "~/code"}
+        ],
+        "vault": {"host": {"type": "ssh", "destination": "newer"}, "path": "~/vault"}
+    }"#;
+    let opened = open(cx, Some(settings)).await;
+    let button = |name: &str| format!("{name}-older-{DIVERGED}");
+    let there = |window: &mut Window, name: &str| window.try_find(button(name)).is_some();
+    opened.click_id(cx, format!("open-{DIVERGED}"));
+    opened.act(cx, |window, _| {
+        assert!(!there(window, "sure"));
+        assert!(!there(window, "use-vaults"), "Codex would mix them up");
+    });
+    opened.click_id(cx, button("use-hosts"));
+    opened.act(cx, |window, _| {
+        assert!(there(window, "sure"));
+        assert!(!there(window, "use-hosts"));
+    });
+    opened.click_id(cx, button("cancel"));
+    opened.act(cx, |window, _| assert!(!there(window, "sure")));
+    assert!(opened.machines.done.lock().unwrap().is_empty());
+
+    opened.click_id(cx, button("set-aside"));
+    assert!(matches!(
+        &opened.machines.done.lock().unwrap()[..],
+        [(on, Task::SetAside(_))] if on == "older"
+    ));
+    opened.act(cx, |window, _| {
+        assert!(!there(window, "use-hosts"), "nothing is left to choose");
+        assert!(!there(window, "set-aside"));
+    });
+}
+
+#[gpui_kit::test]
+async fn coming_back_reads_the_sessions_again_but_wakes_nothing(cx: &mut TestAppContext) {
+    let settings = r#"{
+        "hosts": [
+            {"connection": {"type": "ssh", "destination": "laptop"}, "code": "~/code"},
+            {"connection": {"type": "wsl", "distro": "Ubuntu"}, "code": "~/code"}
+        ],
+        "vault": {"host": {"type": "ssh", "destination": "laptop"}, "path": "~/vault"}
+    }"#;
+    let opened = open(cx, Some(settings)).await;
+    let come_back = |cx: &mut TestAppContext| {
+        opened.act(cx, |window, _| window.activate_window());
+        VisualTestContext::from_window(opened.window, cx).deactivate_window();
+        opened.machines.asked.lock().unwrap().clear();
+        opened.act(cx, |window, _| window.activate_window());
+        opened.machines.asked.lock().unwrap().clone()
+    };
+    assert!(come_back(cx).is_empty(), "it was only just read");
+    cx.executor().advance_clock(Duration::from_secs(60));
+    VisualTestContext::from_window(opened.window, cx).deactivate_window();
+    opened.machines.asked.lock().unwrap().clear();
+    opened.act(cx, |window, _| window.activate_window());
+    assert_eq!(*opened.machines.asked.lock().unwrap(), ["laptop"]);
+    opened.click(cx, "refresh");
+    let asked = opened.machines.asked.lock().unwrap().clone();
+    assert!(asked.contains(&"Ubuntu".into()), "{asked:?}");
 }
 
 #[gpui_kit::test]
