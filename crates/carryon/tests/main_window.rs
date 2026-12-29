@@ -34,14 +34,14 @@ use carryon_hosts::{
 };
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Entity, SharedString, TestAppContext, Window,
-    WindowOptions, test::TestWindowExt as _,
+    WindowOptions, px, size, test::TestWindowExt as _,
 };
 use tempfile::TempDir;
 
 /// Every host but this machine starts without a helper.
 #[derive(Default)]
 struct MadeUp {
-    helper_on: Mutex<Option<Connection>>,
+    helper_on: Mutex<Vec<Connection>>,
     vault_checks: AtomicUsize,
     /// What was asked for that changes something, and where.
     done: Mutex<Vec<(String, Task)>>,
@@ -69,11 +69,11 @@ impl Backend for MadeUp {
         let mut report = report(Outcome::Good, &format!("{} {}", host.name(), host.code));
         report.has_vault = host.name() == "keeper";
         if host.connection != Connection::ThisMachine {
-            let installed = self.helper_on.lock().unwrap().as_ref() == Some(&host.connection);
+            let installed = self.helper_on.lock().unwrap().contains(&host.connection);
             report.helper = Some(HelperStatus {
                 state: if installed {
                     HelperState::Ready
-                } else if host.name() == "gone" {
+                } else if ["gone", "old", "stuck"].contains(&host.name()) {
                     HelperState::Outdated
                 } else {
                     HelperState::Missing
@@ -93,16 +93,16 @@ impl Backend for MadeUp {
     }
 
     fn install_helper(&self, on: &Connection, target: &'static str) -> Result<(), HelperError> {
-        if on.name() == "full" {
+        if ["full", "stuck"].contains(&on.name()) {
             return Err(HelperError::Refused("no space left".into()));
         }
         assert_eq!(target, "some-linux");
-        *self.helper_on.lock().unwrap() = Some(on.clone());
+        self.helper_on.lock().unwrap().push(on.clone());
         Ok(())
     }
 
     fn uninstall_helper(&self, _: &Connection) -> Result<(), HelperError> {
-        *self.helper_on.lock().unwrap() = None;
+        self.helper_on.lock().unwrap().clear();
         Ok(())
     }
 
@@ -115,6 +115,14 @@ impl Backend for MadeUp {
     ) -> Result<Answer, SyncError> {
         if on.name() == "gone" {
             return Err(SyncError::NoHelper("gone".into()));
+        }
+        if on.name() == "busy" {
+            let id = |n| format!("0b5e3c0e-7a51-4a55-9d3b-0f6c1f3d2b0{n}");
+            let sessions = (0..8).map(|n| Listed {
+                modified: 8 - n,
+                ..listed(&id(n), SessionState::OnlyHere)
+            });
+            return Ok(Answer::Sessions(sessions.collect()));
         }
         let mut done = self.done.lock().unwrap();
         // One session on `laptop`, which can go to `desk` but not to `bare`.
@@ -439,6 +447,88 @@ async fn the_helper_is_installed_only_when_asked(cx: &mut TestAppContext) {
             window.try_find("problem").is_some() && window.try_find("install-helper").is_some()
         );
     });
+}
+
+#[gpui_kit::test]
+async fn older_helpers_are_updated_together_or_one_by_one(cx: &mut TestAppContext) {
+    let settings = r#"{
+        "hosts": [
+            {"connection": {"type": "ssh", "destination": "old"}, "code": "~/code"},
+            {"connection": {"type": "ssh", "destination": "gone"}, "code": "~/code"},
+            {"connection": {"type": "ssh", "destination": "stuck"}, "code": "~/code"},
+            {"connection": {"type": "ssh", "destination": "bare"}, "code": "~/code"}
+        ],
+        "vault": {"host": {"type": "ssh", "destination": "old"}, "path": "~/vault"}
+    }"#;
+    let opened = open(cx, Some(settings)).await;
+    let there = |opened: &Opened, cx: &mut TestAppContext| {
+        let mut there = Vec::new();
+        opened.act(cx, |window, _| {
+            for id in [
+                "update-all",
+                "update-old",
+                "update-gone",
+                "update-stuck",
+                "problem",
+            ] {
+                if window.try_find(id).is_some() {
+                    there.push(id);
+                }
+            }
+        });
+        there
+    };
+    assert_eq!(
+        there(&opened, cx),
+        ["update-all", "update-old", "update-gone", "update-stuck"]
+    );
+    opened.click(cx, "update-old");
+    assert_eq!(
+        opened.page(cx),
+        Page::Sessions,
+        "it isn't the host's own row"
+    );
+    assert_eq!(
+        there(&opened, cx),
+        ["update-all", "update-gone", "update-stuck"]
+    );
+    // One that fails doesn't stop the others.
+    opened.click(cx, "update-all");
+    assert_eq!(there(&opened, cx), ["update-stuck", "problem"]);
+    let updated: Vec<_> = {
+        let on = opened.machines.helper_on.lock().unwrap();
+        on.iter().map(|on| on.name().to_string()).collect()
+    };
+    assert_eq!(updated, ["old", "gone"], "none is installed on bare");
+}
+
+#[gpui_kit::test]
+async fn a_full_folder_shows_only_the_latest_at_first(cx: &mut TestAppContext) {
+    let settings = r#"{
+        "hosts": [{"connection": {"type": "ssh", "destination": "busy"}, "code": "~/code"}],
+        "vault": {"host": {"type": "ssh", "destination": "busy"}, "path": "~/vault"}
+    }"#;
+    let opened = open(cx, Some(settings)).await;
+    let shown = |opened: &Opened, cx: &mut TestAppContext| {
+        let mut shown = 0;
+        opened.act(cx, |window, _| {
+            let id = |n: &i32| format!("session-0b5e3c0e-7a51-4a55-9d3b-0f6c1f3d2b0{n}");
+            shown = (0..8)
+                .take_while(|n| window.try_find(id(n)).is_some())
+                .count();
+        });
+        shown
+    };
+    assert_eq!(shown(&opened, cx), 5);
+    opened.click(cx, "more-app");
+    assert!(shown(&opened, cx) > 5);
+    opened.act(cx, |window, _| window.resize(size(px(1000.), px(1200.))));
+    assert_eq!(shown(&opened, cx), 8);
+    opened.click(cx, "more-app");
+    assert_eq!(shown(&opened, cx), 5);
+    // What was searched for is never held back.
+    opened.type_in(cx, "find-session", "fix");
+    assert_eq!(shown(&opened, cx), 8);
 }
 
 #[gpui_kit::test]

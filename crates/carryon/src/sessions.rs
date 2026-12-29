@@ -70,6 +70,8 @@ enum Looked {
 enum Row {
     /// A project's folder, by its position in `folders`.
     Folder(usize),
+    /// Shows the rest of that folder's sessions, or only the latest again.
+    More(usize),
     /// By position in `found`.
     Session(usize),
     /// The vault, under the open session.
@@ -88,10 +90,15 @@ struct Folder {
     /// When the latest of them was used.
     modified: u64,
     open: bool,
+    /// Whether more than the latest are shown.
+    all: bool,
 }
 
+/// How many of a folder's sessions are shown at first.
+const LATEST: usize = 5;
+
 /// How much further in sessions are when they are in folders.
-const INDENT: f32 = 16.;
+const INDENT: f32 = 28.;
 
 /// Tall enough for two lines and a button.
 const ROW: f32 = 52.;
@@ -138,6 +145,8 @@ pub(crate) struct Sessions {
     folders: Vec<Folder>,
     by_folder: bool,
     closed: HashSet<Option<ProjectKey>>,
+    /// The folders that show all their sessions.
+    full: HashSet<Option<ProjectKey>>,
     /// The session whose machines are shown.
     open: Option<SessionId>,
     /// Whether they are shown to delete it from, and not to send it to.
@@ -185,6 +194,7 @@ impl Sessions {
             folders: Vec::new(),
             by_folder: true,
             closed: HashSet::new(),
+            full: HashSet::new(),
             open: None,
             deleting: false,
             looked: Vec::new(),
@@ -279,25 +289,39 @@ impl Sessions {
         self.folders.clear();
         if self.by_folder {
             // What was searched for shouldn't stay hidden.
-            let closed = |project: &_| search.is_empty() && self.closed.contains(project);
-            self.folders = into_folders(&mut self.found, closed);
+            self.folders = into_folders(&mut self.found);
+            for folder in &mut self.folders {
+                folder.open = !search.is_empty() || !self.closed.contains(&folder.project);
+                folder.all = !search.is_empty() || self.full.contains(&folder.project);
+            }
         }
         self.rows.clear();
         let mut look_for = None;
-        let mut folders = self.folders.iter().enumerate();
-        let (mut left, mut shown) = (0, true);
-        for (at, session) in self.found.iter().enumerate() {
-            if left == 0
-                && let Some((folder, Folder { sessions, open, .. })) = folders.next()
-            {
-                self.rows.push(Row::Folder(folder));
-                (left, shown) = (*sessions, *open);
+        // Which sessions to show, each folder's after the folder itself.
+        let mut lines = Vec::new();
+        let mut first = 0;
+        for (at, folder) in self.folders.iter().enumerate() {
+            lines.push(Row::Folder(at));
+            if folder.open {
+                let shown = if folder.has_more() && !folder.all {
+                    LATEST
+                } else {
+                    folder.sessions
+                };
+                lines.extend((first..first + shown).map(Row::Session));
+                if folder.has_more() && search.is_empty() {
+                    lines.push(Row::More(at));
+                }
             }
-            left = left.saturating_sub(1);
-            if !shown {
-                continue;
-            }
-            self.rows.push(Row::Session(at));
+            first += folder.sessions;
+        }
+        if !self.by_folder {
+            lines.extend((0..self.found.len()).map(Row::Session));
+        }
+        for line in lines {
+            self.rows.push(line);
+            let Row::Session(at) = line else { continue };
+            let session = &self.found[at];
             if self.open.as_ref() != Some(&session.id) {
                 continue;
             }
@@ -762,6 +786,10 @@ impl Sessions {
                 Some(folder) => Self::folder_row(line, folder, cx),
                 None => line.into_any_element(),
             },
+            Row::More(at) => match self.folders.get(at) {
+                Some(folder) => self.more_row(line, folder, cx),
+                None => line.into_any_element(),
+            },
             Row::Session(at) => match self.found.get(at) {
                 Some(session) => self.session_row(line, session, cx),
                 None => line.into_any_element(),
@@ -789,10 +817,7 @@ impl Sessions {
     fn folder_row(line: Div, folder: &Folder, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let (muted, accent, ring) = (theme.muted_foreground, theme.sidebar_accent, theme.ring);
-        let name = match &folder.project {
-            None => "Outside the code folder".into(),
-            project => project_name(project.as_ref()),
-        };
+        let name = folder.name();
         let count = match folder.sessions {
             1 => "1 session".to_string(),
             count => format!("{count} sessions"),
@@ -825,8 +850,41 @@ impl Sessions {
                 .size_4()
                 .text_color(muted),
             )
+            .child(
+                Icon::new(if folder.open {
+                    IconName::FolderOpen
+                } else {
+                    IconName::Folder
+                })
+                .size_4()
+                .text_color(theme.warning),
+            )
             .child(div().flex_1().min_w_0().truncate().child(name))
             .child(div().flex_none().text_xs().text_color(muted).child(about))
+            .into_any_element()
+    }
+
+    fn more_row(&self, line: Div, folder: &Folder, cx: &mut Context<Self>) -> AnyElement {
+        let label = if folder.all {
+            format!("Show only the latest {LATEST}")
+        } else {
+            format!("Show all {}", folder.sessions)
+        };
+        let project = folder.project.clone();
+        // In line with the titles above it.
+        line.pl(self.left(32.))
+            .child(
+                Button::new(SharedString::from(format!("more-{}", folder.name())))
+                    .label(label)
+                    .small()
+                    .ghost()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.full.remove(&project) {
+                            this.full.insert(project.clone());
+                        }
+                        this.arrange(cx);
+                    })),
+            )
             .into_any_element()
     }
 
@@ -1263,11 +1321,23 @@ impl Sessions {
     }
 }
 
+impl Folder {
+    fn name(&self) -> String {
+        match &self.project {
+            None => "Outside the code folder".into(),
+            project => project_name(project.as_ref()),
+        }
+    }
+
+    /// Whether there are enough to not show all at first. Hiding just one
+    /// would save no room.
+    fn has_more(&self) -> bool {
+        self.sessions > LATEST + 1
+    }
+}
+
 /// Sorts sessions, which have the latest first, into their folders.
-fn into_folders(
-    sessions: &mut [Merged],
-    closed: impl Fn(&Option<ProjectKey>) -> bool,
-) -> Vec<Folder> {
+fn into_folders(sessions: &mut [Merged]) -> Vec<Folder> {
     let mut folders: Vec<Folder> = Vec::new();
     let mut places = HashMap::new();
     for session in &*sessions {
@@ -1276,7 +1346,8 @@ fn into_folders(
                 project: session.project.clone(),
                 sessions: 0,
                 modified: session.latest.modified,
-                open: !closed(&session.project),
+                open: true,
+                all: false,
             });
             folders.len() - 1
         });
@@ -1446,25 +1517,17 @@ mod tests {
             listed(5, Some("b"), 20),
         ];
         let mut found = merge([(&Connection::ThisMachine, &sessions[..])]);
-        let b = ProjectKey::new("code", "b").unwrap();
-        let folders = into_folders(&mut found, |project| project.as_ref() == Some(&b));
+        let folders = into_folders(&mut found);
         let folders: Vec<_> = folders
             .iter()
-            .map(|f| {
-                (
-                    project_name(f.project.as_ref()),
-                    f.sessions,
-                    f.modified,
-                    f.open,
-                )
-            })
+            .map(|f| (f.name(), f.sessions, f.modified))
             .collect();
         assert_eq!(
             folders,
             [
-                ("b".into(), 2, 40, false),
-                ("a".into(), 2, 30, true),
-                ("outside the code folder".into(), 1, 50, true),
+                ("b".into(), 2, 40),
+                ("a".into(), 2, 30),
+                ("Outside the code folder".into(), 1, 50),
             ]
         );
         let titles = found.iter().map(|s| s.latest.title.as_deref().unwrap());

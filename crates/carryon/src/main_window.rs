@@ -16,7 +16,6 @@ use gpui_kit::{
         button::{Button, ButtonVariants},
         input::{InputEvent, InputState},
         scroll::{ScrollableElement as _, ScrollbarMode},
-        tooltip::Tooltip,
     },
     div,
     prelude::FluentBuilder as _,
@@ -99,7 +98,10 @@ pub struct MainWindow {
     checks: Vec<(Connection, Checked)>,
     distros: Vec<String>,
     /// The host whose helper is being installed or removed.
-    changing_helper: Option<Connection>,
+    /// The hosts whose helpers are being changed.
+    changing_helpers: Vec<Connection>,
+    /// Whether that is because all were asked for.
+    updating_all: bool,
     ssh_name: Entity<InputState>,
     code_folder: Entity<InputState>,
     vault_folder: Entity<InputState>,
@@ -193,7 +195,8 @@ impl MainWindow {
             page: Page::Vault,
             checks: Vec::new(),
             distros: Vec::new(),
-            changing_helper: None,
+            changing_helpers: Vec::new(),
+            updating_all: false,
             ssh_name,
             code_folder,
             vault_folder,
@@ -375,10 +378,14 @@ impl MainWindow {
         action: HelperAction,
         cx: &mut Context<Self>,
     ) {
-        if self.changing_helper.is_some() {
+        if self.changing_helpers.contains(&connection) {
             return;
         }
-        self.changing_helper = Some(connection.clone());
+        // Each of several can add its own.
+        if self.changing_helpers.is_empty() && !self.read_only {
+            self.problem = None;
+        }
+        self.changing_helpers.push(connection.clone());
         let backend = self.backend.clone();
         let changing = cx.background_executor().spawn({
             let connection = connection.clone();
@@ -392,17 +399,50 @@ impl MainWindow {
         cx.spawn(async move |this, cx| {
             let result = changing.await;
             let _ = this.update(cx, |this, cx| {
-                this.changing_helper = None;
-                this.problem = result.err().map(|e| {
-                    let name = connection.name();
-                    format!("Couldn't change the helper on {name}: {e}").into()
-                });
+                this.changing_helpers.retain(|c| *c != connection);
+                match result {
+                    Ok(()) => {
+                        // Until the check below says so too.
+                        let mut checks = this.checks.iter_mut();
+                        if matches!(action, HelperAction::Install(_))
+                            && let Some((_, checked)) = checks.find(|(c, _)| *c == connection)
+                            && let Some(report) = &mut checked.report
+                            && let Some(helper) = &mut report.helper
+                        {
+                            helper.state = HelperState::Ready;
+                        }
+                    }
+                    Err(e) => {
+                        let name = connection.name();
+                        let new = format!("Couldn't change the helper on {name}: {e}");
+                        this.problem = Some(match &this.problem {
+                            Some(before) => format!("{before}. {new}").into(),
+                            None => new.into(),
+                        });
+                    }
+                }
                 this.start_check(&connection, cx);
+                if this.changing_helpers.is_empty() {
+                    this.updating_all = false;
+                    // The new ones may say more about their sessions.
+                    if this.page == Page::Sessions {
+                        let config = &this.config;
+                        this.sessions.update(cx, |page, cx| page.open(config, cx));
+                    }
+                }
                 cx.notify();
             });
         })
         .detach();
         cx.notify();
+    }
+
+    /// Updates the helper on every host that has an older one.
+    fn update_all(&mut self, cx: &mut Context<Self>) {
+        self.updating_all = true;
+        for (connection, target) in self.updates_for_helpers() {
+            self.change_helper(connection, HelperAction::Install(target), cx);
+        }
     }
 
     fn start_check(&mut self, connection: &Connection, cx: &mut Context<Self>) {
@@ -558,7 +598,7 @@ impl MainWindow {
                 Page::Sessions,
                 cx,
             ))
-            .child(heading("Hosts", muted))
+            .child(self.hosts_heading(cx))
             .children(hosts)
             .child(self.add_section(cx))
             .child(heading("Saved to", muted))
@@ -653,12 +693,53 @@ impl MainWindow {
         )
     }
 
-    /// Whether this app has a newer helper for a host than the one there.
-    fn update_for(&self, connection: &Connection) -> bool {
-        self.checked(connection)
-            .and_then(|checked| checked.report.as_ref()?.helper)
-            .is_some_and(|helper| {
-                matches!(helper.state, HelperState::Outdated | HelperState::TooOld)
+    /// Which build to update a host's helper to, when the one there is older.
+    fn update_for(&self, connection: &Connection) -> Option<&'static str> {
+        let helper = self.checked(connection)?.report.as_ref()?.helper?;
+        let older = matches!(helper.state, HelperState::Outdated | HelperState::TooOld);
+        helper.target.filter(|_| older)
+    }
+
+    /// The hosts with an older helper, and the build each needs.
+    fn updates_for_helpers(&self) -> Vec<(Connection, &'static str)> {
+        let hosts = self.config.hosts.iter();
+        hosts
+            .filter_map(|host| {
+                let target = self.update_for(&host.connection)?;
+                Some((host.connection.clone(), target))
+            })
+            .collect()
+    }
+
+    /// The line above the hosts. For one update, there is the host's own.
+    fn hosts_heading(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let updates = self.updates_for_helpers();
+        let names: Vec<_> = updates.iter().map(|(on, _)| on.name()).collect();
+        let label = if self.updating_all {
+            "Updating…"
+        } else {
+            "Update all"
+        };
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(heading("Hosts", cx.theme().muted_foreground))
+            .when(self.updating_all || updates.len() > 1, |row| {
+                row.child(
+                    Button::new("update-all")
+                        .icon(
+                            Icon::default()
+                                .data(UPDATE_ICON)
+                                .text_color(cx.theme().warning),
+                        )
+                        .label(label)
+                        .xsmall()
+                        .ghost()
+                        .disabled(!self.changing_helpers.is_empty())
+                        .tooltip(format!("Updates the helper on {}", names.join(", ")))
+                        .on_click(cx.listener(|this, _, _, cx| this.update_all(cx))),
+                )
             })
     }
 
@@ -678,8 +759,10 @@ impl MainWindow {
         let update_id = SharedString::from(format!("update-{name}"));
         let selected = self.page == page;
         let update = match &page {
-            Page::Host(connection) => self.update_for(connection),
-            _ => false,
+            Page::Host(connection) => self
+                .update_for(connection)
+                .map(|target| (connection.clone(), target)),
+            _ => None,
         };
         let (accent, ring) = (cx.theme().sidebar_accent, cx.theme().ring);
         div()
@@ -703,20 +786,27 @@ impl MainWindow {
             .on_click(cx.listener(move |this, _, window, cx| this.show(page.clone(), window, cx)))
             .child(div().size_2().flex_none().rounded_full().bg(dot))
             .child(div().flex_1().min_w_0().truncate().child(name))
-            .when(update, |row| {
-                let text = "Its helper has an update. Click to see it.";
+            .when_some(update, |row, (connection, target)| {
+                let changing = self.changing_helpers.contains(&connection);
                 row.child(
-                    div()
-                        .id(update_id)
-                        .aria_label(text)
-                        .test_support()
-                        .tooltip(move |window, cx| Tooltip::new(text).build(window, cx))
-                        .child(
+                    Button::new(update_id)
+                        .icon(
                             Icon::default()
                                 .data(UPDATE_ICON)
-                                .size_4()
                                 .text_color(cx.theme().warning),
-                        ),
+                        )
+                        .small()
+                        .ghost()
+                        .loading(changing)
+                        .disabled(changing)
+                        .tooltip("Update its helper")
+                        .accessibility_label(format!("Update the helper on {}", connection.name()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            // Not a click on the host too.
+                            cx.stop_propagation();
+                            let action = HelperAction::Install(target);
+                            this.change_helper(connection.clone(), action, cx);
+                        })),
                 )
             })
             .child(
@@ -829,7 +919,7 @@ impl MainWindow {
             HelperState::Ready | HelperState::TooNew => return None,
         };
         let action = HelperAction::Install(helper.target?);
-        let changing = self.changing_helper.as_ref() == Some(connection);
+        let changing = self.changing_helpers.contains(connection);
         let note = format!(
             "Copies one file to ~/.carryon/bin on {}. It runs only when Carryon uses it.",
             connection.name()
@@ -845,7 +935,7 @@ impl MainWindow {
                         .primary()
                         .label(label)
                         .loading(changing)
-                        .disabled(self.changing_helper.is_some())
+                        .disabled(changing)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.change_helper(connection.clone(), action, cx);
                         })),
@@ -868,6 +958,7 @@ impl MainWindow {
             .is_some_and(|vault| vault.host == connection);
         let installed = helper.is_some_and(|helper| helper.state != HelperState::Missing);
         let from = connection.clone();
+        let changing = self.changing_helpers.contains(&connection);
         div()
             .flex()
             .items_center()
@@ -876,7 +967,7 @@ impl MainWindow {
                 row.child(
                     Button::new("uninstall-helper")
                         .label("Uninstall helper")
-                        .disabled(self.changing_helper.is_some())
+                        .disabled(changing)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.change_helper(from.clone(), HelperAction::Uninstall, cx);
                         })),
