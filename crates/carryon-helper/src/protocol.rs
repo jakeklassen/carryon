@@ -16,7 +16,7 @@ pub const PROTOCOL: u32 = 3;
 /// has an older one that is worth updating. Comparing the files wouldn't do:
 /// they differ between machines that built them from the same source.
 /// `tests/build.rs` notices when this may have been forgotten.
-pub const BUILD: u32 = 4;
+pub const BUILD: u32 = 5;
 
 /// Part of what a helper prints when the app speaks another protocol. Every
 /// version has to print it, for the app to recognize.

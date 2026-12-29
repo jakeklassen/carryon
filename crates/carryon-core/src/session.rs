@@ -442,8 +442,10 @@ pub(crate) fn read_at(file: &mut File, offset: u64, buffer: &mut [u8], path: &Pa
 const TEMP_PREFIX: &str = ".carryon-";
 
 /// A complete new version of a file, not yet in place. Dropping it removes it.
+/// It is closed, as a session can have more files than may be open at once:
+/// macOS allows 256.
 pub(crate) struct Staged {
-    temp: tempfile::NamedTempFile,
+    temp: tempfile::TempPath,
     path: PathBuf,
 }
 
@@ -460,7 +462,10 @@ impl Staged {
             .map_err(Error::io(folder))?;
         fill(&mut temp)?;
         temp.as_file().sync_all().map_err(Error::io(&path))?;
-        Ok(Self { temp, path })
+        Ok(Self {
+            temp: temp.into_temp_path(),
+            path,
+        })
     }
 
     /// Puts the file in place, if what is there is still `expected`.

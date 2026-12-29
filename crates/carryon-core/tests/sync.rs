@@ -531,3 +531,27 @@ fn a_newer_vault_is_refused() {
     let result = Vault::open(FolderStore::new(dir.path()));
     assert!(matches!(result, Err(Error::NewerVault { .. })));
 }
+
+#[test]
+fn a_session_of_many_files_does_not_keep_them_all_open() {
+    let s = setup();
+    s.wsl.say("one\n");
+    for n in 0..300 {
+        s.wsl.write(&format!("{ID}/tool-results/{n}.txt"), "result");
+    }
+    s.wsl.push(&s.vault);
+    let most = Cell::new(0);
+    let count = |_, _| most.set(most.get().max(open_files()));
+    s.mac
+        .compare(&s.vault)
+        .reporting(&count)
+        .pull(Activity::Closed)
+        .unwrap();
+    assert!(most.get() < 200, "{} files open", most.get());
+    assert_eq!(s.mac.state(&s.vault), SessionState::UpToDate);
+}
+
+/// How many files this process has open, where that is easy to tell.
+fn open_files() -> usize {
+    fs::read_dir("/dev/fd").map_or(0, Iterator::count)
+}
