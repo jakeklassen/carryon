@@ -483,7 +483,7 @@ impl Sessions {
         };
         self.outcome = None;
         // Before the first step says more, so a second click does nothing.
-        self.working = Some((job.id.clone(), "Working…".into()));
+        self.working = Some((job.id.clone(), "Working".into()));
         let backend = self.backend.clone();
         self.copied = Arc::default();
         let copied = self.copied.clone();
@@ -508,7 +508,7 @@ impl Sessions {
             let mut saved = false;
             let mut outcome = None;
             if let Some(from) = job.save_from {
-                say("Saving to the vault…".into());
+                say("Saving to the vault".into());
                 let place = place_name(&from.connection).to_string();
                 match run(from, Task::Push(job.target.clone())).await {
                     Ok(_) => saved = true,
@@ -521,7 +521,7 @@ impl Sessions {
             }
             if let (Some(to), None) = (job.send_to, &outcome) {
                 let place = place_name(&to.connection).to_string();
-                say(format!("Sending to {place}…"));
+                say(format!("Sending to {place}"));
                 let tool = job.target.tool;
                 let sent = run(to, Task::Pull(job.target)).await;
                 outcome = Some(match sent.map_err(|e| explain(&e, tool)) {
@@ -586,7 +586,7 @@ impl Sessions {
             return;
         };
         self.outcome = None;
-        self.working = Some((first.session.clone(), "Saving to the vault…".into()));
+        self.working = Some((first.session.clone(), "Saving to the vault".into()));
         let of = jobs.len();
         self.saving = Some(Saving {
             at: 1,
@@ -603,7 +603,7 @@ impl Sessions {
                 let going = this.update(cx, |this, cx| {
                     let saving = this.saving.as_mut().filter(|saving| !saving.stopping)?;
                     saving.at = at + 1;
-                    this.working = Some((target.session.clone(), "Saving to the vault…".into()));
+                    this.working = Some((target.session.clone(), "Saving to the vault".into()));
                     cx.notify();
                     Some(())
                 });
@@ -713,7 +713,7 @@ impl Sessions {
         ) else {
             return;
         };
-        self.working = Some((session.id.clone(), "Working…".into()));
+        self.working = Some((session.id.clone(), "Working".into()));
         self.outcome = None;
         let name = display_title(&session.latest);
         let place = place_name(on).to_string();
@@ -761,7 +761,7 @@ impl Sessions {
         };
         let name = display_title(&session.latest);
         let place = place_name(on).to_string();
-        self.working = Some((session.id.clone(), format!("Deleting from {place}…")));
+        self.working = Some((session.id.clone(), format!("Deleting from {place}")));
         self.copied = Arc::default();
         self.outcome = None;
         self.open = None;
@@ -1025,7 +1025,7 @@ impl Sessions {
             .border_b_1()
             .border_color(theme.border);
         if let Some(saving) = &self.saving {
-            let text = format!("Saving {} of {}…", saving.at, saving.of);
+            let text = format!("Saving {} of {}", saving.at, saving.of);
             return bar
                 .child(
                     div()
@@ -1037,11 +1037,7 @@ impl Sessions {
                 )
                 .child(
                     Button::new("stop-saving")
-                        .label(if saving.stopping {
-                            "Stopping…"
-                        } else {
-                            "Stop"
-                        })
+                        .label(if saving.stopping { "Stopping" } else { "Stop" })
                         .disabled(saving.stopping)
                         .tooltip("Finishes the current session, and leaves the rest")
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1285,9 +1281,9 @@ impl Sessions {
                 .tooltip(if nowhere {
                     "Not on any machine. Carryon can't delete from the vault yet"
                 } else {
-                    "Delete…"
+                    "Delete"
                 })
-                .accessibility_label("Delete…")
+                .accessibility_label("Delete")
                 .disabled(busy || nowhere)
                 .selected(deleting)
                 .on_click(cx.listener(move |this, _, _, cx| this.toggle(&id, true, cx)))
@@ -1319,12 +1315,12 @@ impl Sessions {
                 .on_click(cx.listener(move |this, _, _, cx| this.toggle(&id, false, cx)));
             if newest == Newest::Conflict {
                 // It needs the user, so it says so.
-                send.label("Settle…")
+                send.label("Settle")
             } else {
                 send.icon(send_icon())
                     .ghost()
-                    .tooltip("Send to another machine…")
-                    .accessibility_label("Send to another machine…")
+                    .tooltip("Send to another machine")
+                    .accessibility_label("Send to another machine")
             }
         };
         let copy = command.map(|command| self.command_button(format!("resume-{id}"), command, cx));
@@ -1471,7 +1467,7 @@ impl Sessions {
                 _ if listing.sessions.is_none() && listing.problem.is_some() => {
                     (listing.problem.clone().unwrap_or_default(), warning)
                 }
-                None | Some(Looked::Looking) => ("Checking…".into(), muted),
+                None | Some(Looked::Looking) => ("Checking".into(), muted),
                 Some(Looked::Failed(problem)) => (problem.clone(), warning),
                 // Trying is safe: without the folder, it only gets saved.
                 Some(Looked::Unknown) => {
@@ -1585,7 +1581,7 @@ impl Sessions {
         if self.rows.is_empty() {
             let reading = self.listings.iter().any(|listing| listing.running);
             let text = if reading {
-                "Reading the sessions…"
+                "Reading the sessions"
             } else {
                 "No sessions to show."
             };
@@ -1778,7 +1774,7 @@ impl Render for Sessions {
         let waiting = self.listings.iter().filter(|l| l.running).count();
         let label = match waiting {
             0 => "Refresh".to_string(),
-            _ => format!("Reading {waiting}…"),
+            _ => format!("Reading {waiting}"),
         };
         page.child(
             div()

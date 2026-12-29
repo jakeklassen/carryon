@@ -661,8 +661,8 @@ impl MainWindow {
             ),
             State::Checking | State::Downloading(_) | State::UpToDate | State::Failed => {
                 let (label, busy) = match state {
-                    State::Checking => ("Checking for updates…".into(), true),
-                    State::Downloading(version) => (format!("Downloading {version}…"), true),
+                    State::Checking => ("Checking for updates".into(), true),
+                    State::Downloading(version) => (format!("Downloading {version}"), true),
                     _ => ("Check for updates".into(), false),
                 };
                 Some(
@@ -716,7 +716,7 @@ impl MainWindow {
         let updates = self.updates_for_helpers();
         let names: Vec<_> = updates.iter().map(|(on, _)| on.name()).collect();
         let label = if self.updating_all {
-            "Updating…"
+            "Updating"
         } else {
             "Update all"
         };
@@ -882,14 +882,14 @@ impl MainWindow {
                     .when(connection == Connection::ThisMachine, |row| {
                         row.child(
                             Button::new("browse")
-                                .label("Browse…")
+                                .label("Browse")
                                 .on_click(cx.listener(|_, _, window, cx| Self::browse(window, cx))),
                         )
                     })
                     .child(
                         Button::new("check-host")
                             .primary()
-                            .label(if running { "Checking…" } else { "Check" })
+                            .label(if running { "Checking" } else { "Check" })
                             .loading(running)
                             .on_click(cx.listener(|this, _, _, cx| this.check_host(cx))),
                     ),
@@ -1024,11 +1024,7 @@ impl MainWindow {
                     .child(
                         Button::new("check-vault")
                             .primary()
-                            .label(if running {
-                                "Checking…"
-                            } else {
-                                "Check and use"
-                            })
+                            .label(if running { "Checking" } else { "Check and use" })
                             .loading(running)
                             .disabled(self.vault_host.is_none())
                             .on_click(cx.listener(|this, _, _, cx| this.check_vault(cx))),

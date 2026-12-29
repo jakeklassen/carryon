@@ -124,7 +124,7 @@ involved. Sessions always go in Claude's normal location on each host, so
 
 - Setup suggests `~/code`, except on Windows, where few people keep code in their
   user folder: there it starts empty and asks. This machine's folder can be picked
-  with **Browse…**. You can add more roots later.
+  with **Browse**. You can add more roots later.
 - One project can be pointed somewhere else on one host.
 - A project outside every root is listed but can't sync until it's mapped.
 - The real path is read from inside the transcript. The folder name is
