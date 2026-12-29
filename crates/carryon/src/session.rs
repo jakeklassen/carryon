@@ -27,6 +27,13 @@ pub(crate) fn tool_icon(tool: Tool) -> Icon {
     }
 }
 
+/// From Lucide (ISC).
+const TRASH_ICON: &[u8] = include_bytes!("../assets/trash.svg");
+
+pub(crate) fn trash_icon() -> Icon {
+    Icon::default().data(TRASH_ICON)
+}
+
 pub(crate) fn tool_name(tool: Tool) -> &'static str {
     match tool {
         Tool::Claude => "Claude Code",
@@ -48,6 +55,16 @@ pub(crate) fn copy_command(session: &Listed, windows: bool) -> Option<impl IntoE
             .accessibility_label("Copy command")
             .value(command),
     )
+}
+
+/// Copies the command that deletes a session of Codex's, which also keeps
+/// things about it in its own databases.
+pub(crate) fn copy_codex_delete(id: &SessionId, on: &str) -> impl IntoElement + use<> {
+    Clipboard::new(SharedString::from(format!("codex-delete-{on}-{id}")))
+        .with_size(Size::Medium)
+        .tooltip("Copy the command that deletes this session in a terminal")
+        .accessibility_label("Copy command")
+        .value(format!("codex delete {id}"))
 }
 
 /// Something the user can do with a session.
@@ -209,6 +226,8 @@ mod tests {
                 size: 1,
                 in_git: None,
                 automated: false,
+                archived: false,
+                empty: false,
                 branch: None,
                 other_branch: None,
                 state: SessionState::Diverged,

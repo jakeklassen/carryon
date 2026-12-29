@@ -152,6 +152,14 @@ pub fn run(
                 exists,
             }))
         }
+        Task::Delete {
+            session,
+            project,
+            modified,
+        } => {
+            host.delete(session, project.as_ref(), *modified)?;
+            Ok(Answer::Deleted)
+        }
         Task::KeepBoth(target) => {
             let activity = host.homes.activity(target)?;
             let copy = host.compare(target)?.keep_both(activity)?;
@@ -266,7 +274,7 @@ impl Host<'_> {
         }
     }
 
-    fn list(&self) -> Result<Vec<Listed>> {
+    fn saved(&self) -> Result<Saved> {
         let mut saved = Saved::new();
         for project in self.vault.projects()? {
             for tool in [Tool::Claude, Tool::Codex] {
@@ -274,6 +282,26 @@ impl Host<'_> {
                 saved.insert((tool, project.clone()), sessions.into_iter().collect());
             }
         }
+        Ok(saved)
+    }
+
+    /// Deletes the session that was listed as this one.
+    fn delete(&self, id: &SessionId, project: Option<&ProjectKey>, modified: u64) -> Result<()> {
+        let saved = self.saved()?;
+        let sessions = self.homes.claude.sessions()?;
+        let session = sessions
+            .iter()
+            .filter(|found| found.id == *id)
+            .find(|found| {
+                let path = self.path_of(found, &saved);
+                path.and_then(|path| self.roots.project_at(&path)).as_ref() == project
+            });
+        let session = session.ok_or_else(|| Error::NoSession(id.to_string()))?;
+        self.homes.claude.delete(session, modified)
+    }
+
+    fn list(&self) -> Result<Vec<Listed>> {
+        let mut saved = self.saved()?;
         let mut listed = Vec::new();
         let mut all = self.homes.claude.sessions()?;
         all.extend(self.homes.codex.sessions()?);
@@ -317,6 +345,8 @@ impl Host<'_> {
                 size: found.len,
                 in_git,
                 automated: found.automated,
+                archived: found.archived,
+                empty: found.empty,
                 branch,
                 other_branch,
                 state,
@@ -343,6 +373,8 @@ impl Host<'_> {
                     size: revision.size(),
                     in_git: here(&project).or(revision.in_git()),
                     automated: false,
+                    archived: false,
+                    empty: false,
                     branch: revision.branch().map(Into::into),
                     other_branch: self
                         .roots

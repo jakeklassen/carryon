@@ -5,7 +5,7 @@ use std::{fmt::Write as _, fs, path::Path};
 use sha2::{Digest, Sha256};
 
 /// Of the source the helper is made from, tests left out.
-const SOURCE: &str = "dc1e8a9199fadd67a5157a22ed690c5706f488a4fb293172a29f94e3bd20edac";
+const SOURCE: &str = "4e177c449ab26e2fa38576f06ae72e86e8662c1630b6d92737b052a4c0e71f36";
 
 #[test]
 fn a_changed_helper_gets_a_new_build_number() {

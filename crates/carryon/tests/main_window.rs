@@ -209,6 +209,8 @@ fn listed(id: &str, state: SessionState) -> Listed {
         size: 1,
         in_git: Some(true),
         automated: false,
+        archived: false,
+        empty: false,
         branch: None,
         other_branch: None,
         state,
@@ -461,9 +463,9 @@ async fn a_conflict_is_settled_where_it_is(cx: &mut TestAppContext) {
         assert!(!shown(window, AUTOMATED));
         assert!(shown(window, AUTOMATED_SAVED), "it was saved");
     });
-    opened.click(cx, "toggle-automated");
+    opened.click(cx, "toggle-hidden");
     opened.act(cx, |window, _| assert!(shown(window, AUTOMATED)));
-    opened.click(cx, "toggle-automated");
+    opened.click(cx, "toggle-hidden");
     opened.act(cx, |window, _| assert!(!shown(window, AUTOMATED)));
 
     opened.click_id(cx, format!("open-{DIVERGED}"));
@@ -580,6 +582,38 @@ async fn a_session_is_saved_even_when_it_cannot_be_sent(cx: &mut TestAppContext)
     opened.act(cx, |window, _| {
         assert!(window.try_find(format!("save-{HERE}")).is_none());
         assert!(window.try_find(format!("send-full-{HERE}")).is_some());
+    });
+}
+
+#[gpui_kit::test]
+async fn a_session_is_deleted_where_asked_after_a_second_click(cx: &mut TestAppContext) {
+    let opened = open(cx, Some(MACHINES)).await;
+    let delete = format!("delete-laptop-{HERE}");
+    opened.act(cx, |window, _| {
+        assert!(window.try_find(delete.clone()).is_none());
+    });
+    opened.click_id(cx, format!("ask-delete-{HERE}"));
+    opened.act(cx, |window, _| {
+        // Only where it is, and not among the machines to send it to.
+        assert!(window.try_find(format!("delete-desk-{HERE}")).is_none());
+        assert!(window.try_find(format!("send-desk-{HERE}")).is_none());
+    });
+    assert!(opened.machines.done.lock().unwrap().is_empty());
+    opened.click_id(cx, delete);
+    assert_eq!(
+        *opened.machines.done.lock().unwrap(),
+        [(
+            "laptop".to_string(),
+            Task::Delete {
+                session: SessionId::new(HERE).unwrap(),
+                project: Some(ProjectKey::new("code", "app").unwrap()),
+                modified: 0,
+            }
+        )]
+    );
+    opened.act(cx, |window, _| {
+        assert!(window.try_find("outcome").is_some());
+        assert!(window.try_find(format!("delete-laptop-{HERE}")).is_none());
     });
 }
 

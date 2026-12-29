@@ -100,7 +100,9 @@ then offers:
    complete line.
 5. Deletions never travel. Claude deletes transcripts older than 30 days by
    default (`cleanupPeriodDays`), and a cleaned or dead machine must not empty
-   the vault. Checking a host shows its setting.
+   the vault. Checking a host shows its setting. Deleting a session in Carryon
+   deletes it from the one machine you chose, and never from the vault. It is
+   refused while the session is open, or if it changed since it was listed.
 6. If two machines push at once, the second is told to look again.
 
 ## Matching folders between machines

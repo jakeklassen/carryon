@@ -16,7 +16,7 @@ pub const PROTOCOL: u32 = 3;
 /// has an older one that is worth updating. Comparing the files wouldn't do:
 /// they differ between machines that built them from the same source.
 /// `tests/build.rs` notices when this may have been forgotten.
-pub const BUILD: u32 = 5;
+pub const BUILD: u32 = 6;
 
 /// Part of what a helper prints when the app speaks another protocol. Every
 /// version has to print it, for the app to recognize.
@@ -54,6 +54,15 @@ pub enum Task {
     /// What pulling a session of this project here would find. Helpers before
     /// build 2 don't know it.
     Look(ProjectKey),
+    /// Delete one of Claude Code's sessions here. The vault's copy stays.
+    /// Helpers before build 6 don't know it.
+    Delete {
+        session: SessionId,
+        /// As it was listed. The same session can be here for two projects.
+        project: Option<ProjectKey>,
+        /// As it was listed, so one that has changed since isn't deleted.
+        modified: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,6 +93,7 @@ pub enum Message {
 pub enum Answer {
     Sessions(Vec<Listed>),
     Synced,
+    Deleted,
     /// The new session this host's copy became.
     KeptBoth(SessionId),
     Place(Place),
@@ -122,6 +132,12 @@ pub struct Listed {
     /// helpers don't say.
     #[serde(default)]
     pub automated: bool,
+    /// Whether the user archived it in Claude here. Older helpers don't say.
+    #[serde(default)]
+    pub archived: bool,
+    /// Whether nothing was said in it. Older helpers don't say.
+    #[serde(default)]
+    pub empty: bool,
     /// The Git branch the session was last on. Older helpers don't say.
     #[serde(default)]
     pub branch: Option<String>,

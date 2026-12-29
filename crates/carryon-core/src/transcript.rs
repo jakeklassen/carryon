@@ -102,6 +102,40 @@ pub fn is_automated<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> bool {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct Said {
+    r#type: Option<String>,
+    #[serde(default)]
+    is_meta: bool,
+    message: Option<Message>,
+}
+
+/// Whether nothing was said in this session, given all of its transcript: it
+/// was opened, and perhaps a command such as /resume was used. What this
+/// doesn't recognize counts as something.
+pub fn is_empty(transcript: &[u8]) -> bool {
+    transcript
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.trim_ascii().is_empty())
+        .all(|line| {
+            let Ok(said) = serde_json::from_slice::<Said>(line) else {
+                return false;
+            };
+            match said.r#type.as_deref() {
+                Some("assistant") => false,
+                Some("user") => {
+                    said.is_meta
+                        || matches!(said.message, Some(Message { content: Content::Text(text) })
+                            if ["<command-", "<local-command-"]
+                                .iter()
+                                .any(|note| text.trim_start().starts_with(note)))
+                }
+                _ => true,
+            }
+        })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Prompt {
     r#type: String,
     #[serde(default)]
@@ -217,6 +251,26 @@ mod tests {
         assert!(!is_automated([opened, print]));
         assert!(!is_automated([&br#"{"entrypoint":"new"}"#[..]]));
         assert!(!is_automated([&b"{}"[..]]));
+    }
+
+    #[test]
+    fn a_session_with_only_commands_is_empty() {
+        let opened = r#"{"type":"mode"}
+{"type":"user","isMeta":true,"message":{"content":"note"}}
+{"type":"user","message":{"content":"<command-name>/resume</command-name>"}}
+{"type":"system","subtype":"local_command","content":"cancelled"}
+"#;
+        assert!(is_empty(opened.as_bytes()));
+        for line in [
+            r#"{"type":"user","message":{"content":"list"}}"#,
+            r#"{"type":"user","message":{"content":"<bash-input>ls</bash-input>"}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"image"}]}}"#,
+            r#"{"type":"user","message":{"new":1}}"#,
+            r#"{"type":"assistant","message":{"content":[]}}"#,
+            r#"{"cut of"#,
+        ] {
+            assert!(!is_empty(format!("{opened}{line}").as_bytes()), "{line}");
+        }
     }
 
     #[test]

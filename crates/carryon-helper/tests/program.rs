@@ -228,6 +228,37 @@ fn a_session_goes_to_another_machine_and_back() {
 }
 
 #[test]
+fn a_deleted_session_can_come_back_from_the_vault() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let root = PathBuf::from(root.display().to_string().trim_start_matches(r"\\?\"));
+    let pc = Machine::new(&root, "pc");
+    let cwd = pc.folder.join("code").join("app").display().to_string();
+    let text = serde_json::json!({"cwd": cwd, "aiTitle": "Test"}).to_string() + "\n";
+    fs::create_dir_all(pc.transcript().parent().unwrap()).unwrap();
+    fs::write(pc.transcript(), &text).unwrap();
+    assert_eq!(pc.ask(Task::Push(target())), Ok(Answer::Synced));
+
+    let modified = pc.list()[0].modified;
+    let delete = |project| {
+        pc.ask(Task::Delete {
+            session: target().session,
+            project,
+            modified,
+        })
+    };
+    assert!(delete(None).is_err(), "it is in a project");
+    assert!(pc.transcript().exists());
+    assert_eq!(delete(Some(target().project)), Ok(Answer::Deleted));
+    assert!(!pc.transcript().exists());
+    assert_eq!(pc.list()[0].state, SessionState::OnlyInVault);
+    assert!(delete(Some(target().project)).is_err(), "it is gone");
+
+    assert_eq!(pc.ask(Task::Pull(target())), Ok(Answer::Synced));
+    assert_eq!(fs::read_to_string(pc.transcript()).unwrap(), text);
+}
+
+#[test]
 fn a_codex_session_goes_to_another_machine_and_back() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path().canonicalize().unwrap();

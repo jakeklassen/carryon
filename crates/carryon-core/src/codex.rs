@@ -91,6 +91,8 @@ impl CodexHome {
                 folder: String::new(),
                 path: about.cwd,
                 automated: about.automated,
+                archived: false,
+                empty: false,
                 branch: None,
                 modified: crate::session::seconds(modified),
                 len: about.len,

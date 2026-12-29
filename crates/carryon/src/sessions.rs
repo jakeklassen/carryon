@@ -40,8 +40,8 @@ use crate::{
     backend::Backend,
     merged::{Merged, Newest, merge},
     session::{
-        Action, ago, branch_warning, copy_command, display_title, now, size, tool_icon, tool_name,
-        ways_to_settle,
+        Action, ago, branch_warning, copy_codex_delete, copy_command, display_title, now, size,
+        tool_icon, tool_name, trash_icon, ways_to_settle,
     },
     ui::{field, note_text, status_line, title},
 };
@@ -76,6 +76,8 @@ enum Row {
     Vault(usize),
     /// A machine, by position in `hosts`, under the open session.
     Machine(usize, usize),
+    /// A machine that has the session, to delete it from.
+    Delete(usize, usize),
 }
 
 /// A project, with its sessions from every machine.
@@ -138,11 +140,14 @@ pub(crate) struct Sessions {
     closed: HashSet<Option<ProjectKey>>,
     /// The session whose machines are shown.
     open: Option<SessionId>,
+    /// Whether they are shown to delete it from, and not to send it to.
+    deleting: bool,
     looked: Vec<(Connection, ProjectKey, Looked)>,
     /// Only sessions on this machine.
     only: Option<Connection>,
-    automated: usize,
-    show_automated: bool,
+    /// How many sessions are archived, empty or automated.
+    hidden: usize,
+    show_hidden: bool,
     search: Entity<InputState>,
     scroll: UniformListScrollHandle,
     /// What is being done, and with which session. One at a time.
@@ -181,10 +186,11 @@ impl Sessions {
             by_folder: true,
             closed: HashSet::new(),
             open: None,
+            deleting: false,
             looked: Vec::new(),
             only: None,
-            automated: 0,
-            show_automated: false,
+            hidden: 0,
+            show_hidden: false,
             search,
             scroll: UniformListScrollHandle::new(),
             working: None,
@@ -259,15 +265,15 @@ impl Sessions {
                 Some((&host.connection, listing.sessions.as_deref()?))
             }));
         let only = self.only.as_ref();
-        self.automated = 0;
+        self.hidden = 0;
         self.found = all
             .into_iter()
             .filter(|session| only.is_none_or(|only| session.copy_on(only).is_some()))
             .filter(|session| session.matches(&search))
             .filter(|session| {
-                let automated = session.is_automated();
-                self.automated += usize::from(automated);
-                !automated || self.show_automated
+                let hidden = session.hidden().is_some();
+                self.hidden += usize::from(hidden);
+                !hidden || self.show_hidden
             })
             .collect();
         self.folders.clear();
@@ -292,7 +298,17 @@ impl Sessions {
                 continue;
             }
             self.rows.push(Row::Session(at));
-            if self.open.as_ref() == Some(&session.id) && session.project.is_some() {
+            if self.open.as_ref() != Some(&session.id) {
+                continue;
+            }
+            if self.deleting {
+                let machines = self.hosts.iter().enumerate();
+                self.rows.extend(
+                    machines
+                        .filter(|(_, host)| session.copy_on(&host.connection).is_some())
+                        .map(|(host, _)| Row::Delete(at, host)),
+                );
+            } else if session.project.is_some() {
                 self.rows.push(Row::Vault(at));
                 let machines = 0..self.hosts.len();
                 self.rows
@@ -365,8 +381,10 @@ impl Sessions {
         self.hosts.iter().find(|h| h.connection == *connection)
     }
 
-    fn toggle(&mut self, id: &SessionId, cx: &mut Context<Self>) {
-        self.open = Some(id.clone()).filter(|id| self.open.as_ref() != Some(id));
+    fn toggle(&mut self, id: &SessionId, deleting: bool, cx: &mut Context<Self>) {
+        let shown = self.open.as_ref() == Some(id) && self.deleting == deleting;
+        self.open = (!shown).then(|| id.clone());
+        self.deleting = deleting;
         self.arrange(cx);
     }
 
@@ -542,6 +560,57 @@ impl Sessions {
         cx.notify();
     }
 
+    /// Deletes the session from `on`, and only there.
+    fn delete(&mut self, session: &Merged, on: &Connection, cx: &mut Context<Self>) {
+        let (Some(host), Some(vault), Some(copy), None) = (
+            self.host(on).cloned(),
+            self.vault.clone(),
+            session.copy_on(on),
+            &self.working,
+        ) else {
+            return;
+        };
+        let task = Task::Delete {
+            session: session.id.clone(),
+            project: session.project.clone(),
+            modified: copy.modified,
+        };
+        let name = display_title(&session.latest);
+        let place = place_name(on).to_string();
+        self.working = Some((session.id.clone(), format!("Deleting from {place}…")));
+        self.copied = Arc::default();
+        self.outcome = None;
+        self.open = None;
+        let backend = self.backend.clone();
+        let doing = cx
+            .background_executor()
+            .spawn(async move { backend.sync(&host, &vault, task, &|_, _| {}) });
+        cx.spawn(async move |this, cx| {
+            let result = doing.await;
+            let _ = this.update(cx, |this, cx| {
+                this.working = None;
+                this.outcome = Some(match result {
+                    Ok(_) => (format!("“{name}” is deleted from {place}."), true),
+                    Err(e) => {
+                        let mut problem = e.to_string();
+                        if problem.contains("unknown variant") {
+                            problem = "its helper is too old for that. Open it under Hosts to \
+                                       update it"
+                                .into();
+                        }
+                        (
+                            format!("Couldn't delete “{name}” from {place}: {problem}."),
+                            false,
+                        )
+                    }
+                });
+                this.refresh(cx);
+            });
+        })
+        .detach();
+        self.arrange(cx);
+    }
+
     /// Set when the project on that machine is on another branch than the
     /// session was.
     fn other_branch(&self, on: &Connection, session: &Merged) -> Option<OtherBranch> {
@@ -627,20 +696,23 @@ impl Sessions {
             )
     }
 
-    fn automated_button(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        (self.automated > 0).then(|| {
-            let label = if self.show_automated {
-                format!("Hide {} automated", self.automated)
+    fn hidden_button(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        (self.hidden > 0).then(|| {
+            let label = if self.show_hidden {
+                format!("Hide {} again", self.hidden)
             } else {
-                format!("Show {} automated", self.automated)
+                format!("Show {} hidden", self.hidden)
             };
-            Button::new("toggle-automated")
+            Button::new("toggle-hidden")
                 .label(label)
                 .small()
                 .ghost()
-                .tooltip("Run by a script with claude -p or codex exec, and not saved to the vault")
+                .tooltip(
+                    "Archived in Claude, or not in the vault and either empty or run by a \
+                     script with claude -p or codex exec",
+                )
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.show_automated = !this.show_automated;
+                    this.show_hidden = !this.show_hidden;
                     this.arrange(cx);
                 }))
         })
@@ -700,6 +772,10 @@ impl Sessions {
             },
             Row::Machine(at, host) => match (self.found.get(at), self.hosts.get(host)) {
                 (Some(session), Some(_)) => self.machine_row(line, session, host, cx),
+                _ => line.into_any_element(),
+            },
+            Row::Delete(at, host) => match (self.found.get(at), self.hosts.get(host)) {
+                (Some(session), Some(host)) => self.delete_row(line, session, host, cx),
                 _ => line.into_any_element(),
             },
         }
@@ -764,11 +840,14 @@ impl Sessions {
         let tool = tool_name(session.tool);
         let about = format!("{places}{saved}. {tool}, {project}, {size}, {when}");
         // Its folder says which project it is.
-        let details = if self.by_folder {
+        let mut details = if self.by_folder {
             format!("· {size} · {when}")
         } else {
             format!("· {project} · {size} · {when}")
         };
+        if let Some(why) = session.hidden() {
+            details = format!("· {why} {details}");
+        }
         line.pl(self.left(12.))
             .id(SharedString::from(format!("session-{}", session.id)))
             .aria_label(format!("{name}: {about}"))
@@ -841,9 +920,6 @@ impl Sessions {
 
     fn session_buttons(&self, session: &Merged, cx: &mut Context<Self>) -> AnyElement {
         let id = &session.id;
-        if session.project.is_none() {
-            return div().into_any_element();
-        }
         if let Some((_, doing)) = self.working.as_ref().filter(|(working, _)| working == id) {
             return self.progress(doing, cx).into_any_element();
         }
@@ -853,7 +929,22 @@ impl Sessions {
         let bring = newest != Newest::Conflict
             && self.host(&here).is_some()
             && !session.is_current_on(&here);
-        let open = self.open.as_ref() == Some(id);
+        let shown = self.open.as_ref() == Some(id);
+        let (open, deleting) = (shown && !self.deleting, shown && self.deleting);
+        let trash = (!session.copies.is_empty()).then(|| {
+            let id = id.clone();
+            Button::new(SharedString::from(format!("ask-delete-{id}")))
+                .icon(trash_icon())
+                .ghost()
+                .tooltip("Delete…")
+                .accessibility_label("Delete…")
+                .disabled(busy)
+                .selected(deleting)
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle(&id, true, cx)))
+        });
+        if session.project.is_none() {
+            return div().flex_none().children(trash).into_any_element();
+        }
         let button = |name: &str, label: &str| {
             Button::new(SharedString::from(format!("{name}-{id}")))
                 .label(label.to_string())
@@ -891,9 +982,74 @@ impl Sessions {
                         IconName::ChevronDown
                     })
                     .selected(open)
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(&id, cx)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(&id, false, cx)))
             })
             .children(resume)
+            .children(trash)
+            .into_any_element()
+    }
+
+    /// A machine that has the session, and what deleting it there would lose.
+    fn delete_row(
+        &self,
+        line: Div,
+        session: &Merged,
+        host: &Host,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let (muted, warning) = (theme.muted_foreground, theme.warning);
+        let connection = &host.connection;
+        let id = format!("{}-{}", host.name(), session.id);
+        let codex = session.tool == Tool::Codex;
+        let state = session.copy_on(connection).map(|copy| copy.state);
+        let (text, color) = match state {
+            _ if codex => ("Codex deletes its own. Run this command there", muted),
+            Some(SessionState::UpToDate | SessionState::UpdateAvailable) => {
+                ("The vault has all of it, so you can get it back", muted)
+            }
+            Some(SessionState::ChangesToPush | SessionState::Diverged) => (
+                "Its new work isn't in the vault, and can't be undeleted",
+                warning,
+            ),
+            _ => ("It isn't in the vault, so it can't be undeleted", warning),
+        };
+        line.id(SharedString::from(format!("delete-row-{id}")))
+            .aria_label(format!("{}: {text}", host.name()))
+            .test_support()
+            .pl(self.left(40.))
+            .bg(cx.theme().sidebar)
+            .child(
+                div()
+                    .w(px(130.))
+                    .flex_none()
+                    .truncate()
+                    .child(capitalized(place_name(connection))),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(color)
+                    .child(text),
+            )
+            .map(|row| {
+                if codex {
+                    return row.child(copy_codex_delete(&session.id, host.name()));
+                }
+                let (session, on) = (session.clone(), connection.clone());
+                row.child(
+                    Button::new(SharedString::from(format!("delete-{id}")))
+                        .danger()
+                        .label("Delete here")
+                        .disabled(self.working.is_some())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.delete(&session, &on, cx);
+                        })),
+                )
+            })
             .into_any_element()
     }
 
@@ -1212,7 +1368,7 @@ impl Render for Sessions {
                 .items_center()
                 .justify_between()
                 .child(title("Sessions", "", muted))
-                .children(self.automated_button(cx)),
+                .children(self.hidden_button(cx)),
         );
         if self.vault.is_none() {
             return page.child(status_line(
@@ -1276,6 +1432,8 @@ mod tests {
             size: 1,
             in_git: None,
             automated: false,
+            archived: false,
+            empty: false,
             branch: None,
             other_branch: None,
             state: SessionState::OnlyHere,

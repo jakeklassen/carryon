@@ -74,9 +74,19 @@ impl Merged {
         }
     }
 
-    /// One nobody opened, or cared to save.
-    pub(crate) fn is_automated(&self) -> bool {
-        self.latest.automated && !self.in_vault
+    /// Why it isn't shown until asked, if it isn't.
+    pub(crate) fn hidden(&self) -> Option<&'static str> {
+        let archived = |(_, copy): &(Connection, Listed)| copy.archived;
+        if !self.copies.is_empty() && self.copies.iter().all(archived) {
+            Some("archived")
+        } else if self.in_vault {
+            // Someone cared to save it.
+            None
+        } else if self.latest.empty {
+            Some("empty")
+        } else {
+            self.latest.automated.then_some("automated")
+        }
     }
 
     /// Whether it has every word of `search`, which is in lower case, in its
@@ -145,6 +155,8 @@ mod tests {
             size: 1,
             in_git: None,
             automated: false,
+            archived: false,
+            empty: false,
             branch: Some("feat/42".into()),
             other_branch: None,
             state,
@@ -191,6 +203,28 @@ mod tests {
         assert_eq!(two.newest(), Newest::Conflict);
         let split = one(&[("wsl", UpToDate, 5), ("mac", Diverged, 9)]);
         assert_eq!(split.newest(), Newest::Conflict);
+    }
+
+    #[test]
+    fn clutter_is_hidden_and_what_was_saved_is_not() {
+        use SessionState::{OnlyHere, UpToDate};
+        let hidden = |state, change: fn(&mut Listed)| {
+            let mut listed = listed(state, 5);
+            change(&mut listed);
+            merge([(&on("wsl"), &[listed][..])])[0].hidden()
+        };
+        assert_eq!(hidden(OnlyHere, |_| ()), None);
+        assert_eq!(hidden(OnlyHere, |s| s.empty = true), Some("empty"));
+        assert_eq!(hidden(OnlyHere, |s| s.automated = true), Some("automated"));
+        assert_eq!(hidden(UpToDate, |s| s.automated = true), None);
+        assert_eq!(hidden(UpToDate, |s| s.archived = true), Some("archived"));
+
+        // Still used on another machine.
+        let mut archived = listed(UpToDate, 5);
+        archived.archived = true;
+        let lists = [(on("wsl"), [archived]), (on("mac"), [listed(UpToDate, 5)])];
+        let merged = merge(lists.iter().map(|(on, list)| (on, &list[..])));
+        assert_eq!(merged[0].hidden(), None);
     }
 
     #[test]

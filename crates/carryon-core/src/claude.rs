@@ -78,6 +78,32 @@ impl ClaudeHome {
         Ok(found)
     }
 
+    /// Deletes `session`, one of [`Self::sessions`], for good, unless it is open
+    /// or has changed since `modified`.
+    pub fn delete(&self, session: &FoundSession, modified: u64) -> Result<()> {
+        if self.activity(&session.id)? == Activity::Open {
+            return Err(Error::SessionOpen);
+        }
+        if session.modified != modified {
+            return Err(Error::LocalChanged);
+        }
+        let id = session.id.to_string();
+        let project = self.folder.join("projects").join(&session.folder);
+        // First, as without it there is no session. If it can't be deleted,
+        // everything is still there.
+        let transcript = project.join(format!("{id}.jsonl"));
+        fs::remove_file(&transcript).map_err(Error::io(&transcript))?;
+        let mut others = vec![project.join(&id)];
+        // What Claude keeps elsewhere, by the same ID.
+        for kind in ["file-history", "session-env", "tasks"] {
+            others.push(self.folder.join(kind).join(&id));
+        }
+        for folder in others {
+            remove(fs::remove_dir_all(&folder), &folder)?;
+        }
+        Ok(())
+    }
+
     /// Whether Claude has the session open here.
     pub fn activity(&self, id: &SessionId) -> Result<Activity> {
         for path in entries(&self.folder.join("sessions"))? {
@@ -132,6 +158,7 @@ fn project_path(transcript: &Path, folder: &Path) -> Result<Option<String>> {
 /// `None` when the session has just been deleted.
 fn describe(folder: &Path, id: SessionId) -> Result<Option<FoundSession>> {
     let files = LocalSession::new(folder, id.clone()).files()?;
+    let companions = folder.join(id.to_string());
     let folder = folder.file_name().unwrap_or_default();
     let Some(transcript) = files.get(TRANSCRIPT) else {
         return Ok(None);
@@ -144,10 +171,33 @@ fn describe(folder: &Path, id: SessionId) -> Result<Option<FoundSession>> {
         path: None,
         title: about.title,
         automated: about.automated,
+        archived: is_archived(&companions),
+        empty: about.empty,
         branch: about.branch,
         modified: transcript.modified_seconds(),
         len: files.values().map(|file| file.len).sum(),
     }))
+}
+
+/// What Claude writes beside the subagent logs of a session that the user
+/// archived.
+#[derive(Deserialize)]
+struct Archived {
+    archived: bool,
+}
+
+fn is_archived(companions: &Path) -> bool {
+    fs::read(companions.join("archived.json"))
+        .ok()
+        .and_then(|json| serde_json::from_slice::<Archived>(&json).ok())
+        .is_some_and(|note| note.archived)
+}
+
+fn remove(result: io::Result<()>, path: &Path) -> Result<()> {
+    match result {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(Error::io(path)(e)),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(unix)]
@@ -202,6 +252,45 @@ mod tests {
         assert_eq!(found[0].path.as_deref(), Some("/home/you/code/app"));
         assert_eq!(found[0].title.as_deref(), Some("Fix it"));
         assert_eq!(found[0].len, text.len() as u64 + 5);
+    }
+
+    #[test]
+    fn only_the_session_asked_for_is_deleted() {
+        const OTHER: &str = "0b5e3c0e-7a51-4a55-9d3b-0f6c1f3d2a11";
+        let home = tempfile::tempdir().unwrap();
+        let folder = home.path().join("projects/-home-you-code-app");
+        let history = home.path().join("file-history");
+        for id in [ID, OTHER] {
+            fs::create_dir_all(folder.join(id)).unwrap();
+            fs::create_dir_all(history.join(id)).unwrap();
+            fs::write(folder.join(format!("{id}.jsonl")), "{\"type\":\"mode\"}\n").unwrap();
+        }
+        let archived = folder.join(ID).join("archived.json");
+        fs::write(archived, "{\"archived\":true}").unwrap();
+        let claude = ClaudeHome::new(home.path());
+        let mut found = claude.sessions().unwrap();
+        found.sort_by_key(|session| session.id.clone());
+        assert!(found[0].archived && !found[1].archived);
+        assert!(found[0].empty);
+
+        let session = &found[0];
+        let there = || folder.join(format!("{ID}.jsonl")).exists() && folder.join(ID).exists();
+        let changed = claude.delete(session, session.modified + 1);
+        assert!(matches!(changed, Err(Error::LocalChanged)));
+        fs::create_dir(home.path().join("sessions")).unwrap();
+        let record = home.path().join("sessions/1.json");
+        let json = format!("{{\"pid\":{},\"sessionId\":\"{ID}\"}}", std::process::id());
+        fs::write(&record, json).unwrap();
+        let open = claude.delete(session, session.modified);
+        assert!(matches!(open, Err(Error::SessionOpen)));
+        assert!(there());
+
+        fs::remove_file(record).unwrap();
+        claude.delete(session, session.modified).unwrap();
+        assert!(!folder.join(format!("{ID}.jsonl")).exists());
+        assert!(!folder.join(ID).exists() && !history.join(ID).exists());
+        assert!(folder.join(OTHER).exists() && history.join(OTHER).exists());
+        assert_eq!(claude.sessions().unwrap(), found[1..]);
     }
 
     #[test]

@@ -52,6 +52,10 @@ pub struct FoundSession {
     pub title: Option<String>,
     /// Whether nobody opened it, only `claude -p` or `codex exec`.
     pub automated: bool,
+    /// Whether the user archived it in Claude. Codex's aren't found at all.
+    pub archived: bool,
+    /// Whether nothing was said in it.
+    pub empty: bool,
     /// The Git branch it was last on. Codex only notes the first.
     pub branch: Option<String>,
     /// When its transcript last changed, in seconds since 1970.
@@ -148,6 +152,8 @@ pub(crate) struct About {
     pub title: Option<String>,
     /// Whether nobody opened it: see [`transcript::is_automated`].
     pub automated: bool,
+    /// See [`transcript::is_empty`].
+    pub empty: bool,
     /// See [`transcript::branch`].
     pub branch: Option<String>,
 }
@@ -206,8 +212,10 @@ impl LocalFile {
             Vec::new()
         };
         let first = if start.is_empty() { &end } else { &start };
+        let title = transcript::title(&end);
         Ok(About {
-            title: transcript::title(&end).or_else(|| transcript::first_prompt(&first[..])),
+            empty: start.is_empty() && title.is_none() && transcript::is_empty(&end),
+            title: title.or_else(|| transcript::first_prompt(&first[..])),
             automated: transcript::is_automated([&start[..], &end[..]]),
             branch: transcript::branch(&end),
         })
@@ -278,6 +286,7 @@ impl LocalSession {
         Ok(About {
             title: rollout.title.clone().or(prompt),
             automated: false,
+            empty: false,
             branch: None,
         })
     }
