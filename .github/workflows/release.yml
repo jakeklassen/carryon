@@ -1,9 +1,10 @@
 # Every push to main updates a Release PR: the next version in Cargo.toml and
-# its CHANGELOG.md entry, from Conventional Commits. Merging that PR tags the
-# release, builds the packages, tests installing and updating them, and
-# publishes them to GitHub Releases, where installed copies find them.
+# its CHANGELOG.md entry, from Conventional Commits. Merging that PR builds the
+# packages, tests installing and updating them, tags the release, and publishes
+# them to GitHub Releases, where installed copies find them.
 #
-# CI runs here on every push to main, and nothing is tagged unless it passes.
+# CI runs here on every push to main. For a release the packages are built at
+# the same time, and nothing is tagged unless both succeed.
 #
 # The repository must allow GitHub Actions to create pull requests (Settings >
 # Actions > General). GitHub holds the PR's own CI run until someone approves
@@ -47,9 +48,38 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN || secrets.GITHUB_TOKEN }}
 
+  # Only merging the Release PR changes the version, so one without a tag is new.
+  version:
+    name: Look for a new version
+    runs-on: ubuntu-latest
+    outputs:
+      new: ${{ steps.look.outputs.new }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - id: look
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          test -n "$version"
+          tags=$(gh api "repos/$GH_REPO/git/matching-refs/tags/v$version" --jq '.[].ref')
+          if grep -qxF "refs/tags/v$version" <<< "$tags"; then new=false; else new=true; fi
+          echo "$version is new: $new"
+          echo "new=$new" >> "$GITHUB_OUTPUT"
+
+  builds:
+    name: Builds
+    needs: version
+    if: needs.version.outputs.new == 'true'
+    uses: ./.github/workflows/builds.yml
+
+  # Skipped along with the builds.
   release:
     name: Tag a draft release
-    needs: test
+    needs: [test, builds]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -78,15 +108,10 @@ jobs:
           tag=$(echo "${RELEASES:-[]}" | jq -r 'map(select(.package_name == "carryon")) | .[0].tag // empty')
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
-  builds:
-    name: Builds
-    needs: release
-    if: needs.release.outputs.tag != ''
-    uses: ./.github/workflows/builds.yml
-
   publish:
     name: Publish the release
-    needs: [release, builds]
+    needs: release
+    if: needs.release.outputs.tag != ''
     runs-on: ubuntu-latest
     permissions:
       contents: write
