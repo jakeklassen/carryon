@@ -54,7 +54,7 @@ fn sessions() -> Vec<Session> {
     let mut add = |project: &str, title: &str, tool, ago, size, copies: &[_]| {
         let id = format!("0b5e3c0e-7a51-4a55-9d3b-{:012}", made.len());
         made.push(Session {
-            in_vault: copies.iter().any(|(_, state)| *state != OnlyHere),
+            in_vault: copies.iter().all(|(_, state)| *state != OnlyHere),
             listed: Listed {
                 tool,
                 id: SessionId::new(&id).unwrap(),
@@ -151,6 +151,7 @@ fn sessions() -> Vec<Session> {
         2,
         &[("laptop", ChangesToPush)],
     );
+    add("blog", "Only in the vault now", Claude, 80 * HOUR, 4, &[]);
     add(
         "blog",
         "An archived draft",

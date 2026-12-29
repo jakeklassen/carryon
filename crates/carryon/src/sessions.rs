@@ -1322,16 +1322,16 @@ impl Sessions {
             }
         };
         let copy = command.map(|command| self.command_button(format!("resume-{id}"), command, cx));
-        // Each has its own place, so that they line up from row to row.
+        // A session is either here to continue, or can be brought here, so those
+        // two share a place. The rest line up from row to row.
         let place = |button: Option<Button>| div().flex_none().size_8().children(button);
         div()
             .flex()
             .flex_none()
             .items_center()
             .gap_1()
-            .child(place(bring))
+            .child(place(bring.or(copy)))
             .child(send)
-            .child(place(copy))
             .child(place(trash))
             .into_any_element()
     }
