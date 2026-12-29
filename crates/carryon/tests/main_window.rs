@@ -17,7 +17,7 @@ use carryon::{
     Request,
     backend::Backend,
     main_window::{MainWindow, Page},
-    update::Ready,
+    update::{State, Updates},
 };
 use carryon_core::{
     path::ProjectKey,
@@ -600,8 +600,40 @@ async fn a_downloaded_release_is_offered(cx: &mut TestAppContext) {
         assert!(window.try_find("restart-to-update").is_none());
     });
     let (requests, mut asked) = futures::channel::mpsc::unbounded();
-    let version = "0.2.0".to_string();
-    cx.update(|cx| cx.set_global(Ready { version, requests }));
+    let state = State::Ready("0.2.0".into());
+    cx.update(|cx| cx.set_global(Updates { state, requests }));
     opened.click(cx, "restart-to-update");
     assert_eq!(asked.try_recv().ok(), Some(Request::Update));
+    opened.act(cx, |window, _| {
+        assert!(window.try_find("check-for-updates").is_none());
+    });
+}
+
+#[gpui_kit::test]
+async fn looks_for_updates_when_asked(cx: &mut TestAppContext) {
+    let opened = open(cx, None).await;
+    let (requests, mut asked) = futures::channel::mpsc::unbounded();
+    let set = |cx: &mut TestAppContext, state| {
+        let requests = requests.clone();
+        cx.update(|cx| cx.set_global(Updates { state, requests }));
+    };
+    for state in [State::UpToDate, State::Failed] {
+        set(cx, state);
+        opened.click(cx, "check-for-updates");
+        assert_eq!(asked.try_recv().ok(), Some(Request::CheckForUpdates));
+        opened.act(cx, |window, _| {
+            assert!(window.try_find("update-note").is_some());
+        });
+    }
+    // Asking again wouldn't make it faster.
+    for state in [State::Checking, State::Downloading("0.2.0".into())] {
+        set(cx, state);
+        opened.click(cx, "check-for-updates");
+        assert!(asked.try_recv().is_err());
+    }
+    set(cx, State::Unsupported);
+    opened.act(cx, |window, _| {
+        assert!(window.try_find("update-note").is_some());
+        assert!(window.try_find("check-for-updates").is_none());
+    });
 }

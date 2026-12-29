@@ -15,6 +15,8 @@ pub mod update;
 pub enum Request {
     /// Show the window, opening it if needed.
     Open,
+    /// Look for a newer release now.
+    CheckForUpdates,
     /// Restart into the release that was downloaded.
     Update,
     Quit,

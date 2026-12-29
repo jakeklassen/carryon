@@ -9,9 +9,9 @@ use carryon::{
     instance,
     main_window::{self, MainWindow},
     tray,
-    update::{self, Updater},
+    update::{self, State, Updater, Updates},
 };
-use futures::{StreamExt as _, channel::mpsc};
+use futures::{FutureExt as _, StreamExt as _, channel::mpsc};
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, AsyncApp, Bounds, QuitMode, TitlebarOptions, WindowBounds,
     WindowOptions, px, size,
@@ -76,10 +76,20 @@ async fn run(
     cx: &mut AsyncApp,
 ) {
     let updater = Updater::new();
-    let (found, mut downloaded) = mpsc::unbounded();
-    if let Some(updater) = updater.clone() {
-        look_for_updates(updater, found, cx);
-    }
+    let (found, mut news) = mpsc::unbounded();
+    let (check, checks) = mpsc::unbounded();
+    let state = match updater.clone() {
+        Some(updater) => {
+            look_for_updates(updater, found, checks, cx);
+            State::Checking
+        }
+        None => State::Unsupported,
+    };
+    let show = |state, cx: &mut AsyncApp| {
+        let requests = sender.clone();
+        cx.update(|cx| cx.set_global(Updates { state, requests }));
+    };
+    show(state, cx);
     let mut window = open_window(settings.clone(), cx).await;
     let scale = window
         .update(cx, |_, window, _| window.scale_factor())
@@ -100,20 +110,29 @@ async fn run(
     let mut ready = None;
     loop {
         let request = futures::select_biased! {
-            update = downloaded.select_next_some() => {
-                let version = update.TargetFullRelease.Version.clone();
-                if let Some(tray) = &tray {
-                    tray.offer_update(&version);
-                }
-                let requests = sender.clone();
-                cx.update(|cx| cx.set_global(update::Ready { version, requests }));
-                ready = Some(update);
+            news = news.select_next_some() => {
+                let state = match news {
+                    News::State(state) => state,
+                    News::Downloaded(update) => {
+                        let version = update.TargetFullRelease.Version.clone();
+                        if let Some(tray) = &tray {
+                            tray.offer_update(&version);
+                        }
+                        ready = Some(update);
+                        State::Ready(version)
+                    }
+                };
+                show(state, cx);
                 continue;
             }
             request = requests.next() => request,
         };
         let Some(request) = request else { break };
         match request {
+            // Fails once a release is downloaded, when there is nothing to do.
+            Request::CheckForUpdates => {
+                let _ = check.unbounded_send(());
+            }
             Request::Update => {
                 let (Some(updater), Some(update)) = (&updater, &ready) else {
                     continue;
@@ -135,27 +154,48 @@ async fn run(
     }
 }
 
-/// Looks for a newer release now and every few hours, until one is downloaded.
+/// What looking for a newer release came to.
+enum News {
+    State(State),
+    Downloaded(Box<velopack::UpdateInfo>),
+}
+
+/// Looks for a newer release now, every few hours and at each of `checks`,
+/// until one is downloaded.
 fn look_for_updates(
     updater: Updater,
-    found: mpsc::UnboundedSender<Box<velopack::UpdateInfo>>,
+    found: mpsc::UnboundedSender<News>,
+    mut checks: mpsc::UnboundedReceiver<()>,
     cx: &AsyncApp,
 ) {
     let executor = cx.background_executor().clone();
     cx.background_executor()
         .spawn(async move {
+            // Fails only once the app is quitting.
+            let tell = |news| {
+                let _ = found.unbounded_send(news);
+            };
             loop {
-                match updater.fetch() {
+                tell(News::State(State::Checking));
+                let fetched =
+                    updater.fetch(|version| tell(News::State(State::Downloading(version))));
+                match fetched {
                     Ok(Some(update)) => {
-                        // Fails only once the app is quitting.
-                        let _ = found.unbounded_send(update);
+                        tell(News::Downloaded(update));
                         return;
                     }
-                    Ok(None) => {}
+                    Ok(None) => tell(News::State(State::UpToDate)),
                     // Such as being offline. The next check tries again.
-                    Err(e) => eprintln!("Carryon can't look for updates: {e}"),
+                    Err(e) => {
+                        eprintln!("Carryon can't look for updates: {e}");
+                        tell(News::State(State::Failed));
+                    }
                 }
-                executor.timer(update::CHECK_EVERY).await;
+                let mut wait = executor.timer(update::CHECK_EVERY).fuse();
+                futures::select_biased! {
+                    asked = checks.next() => if asked.is_none() { return },
+                    () = wait => {}
+                }
             }
         })
         .detach();

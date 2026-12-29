@@ -12,7 +12,7 @@ use gpui_kit::{
     ParentElement as _, PathPromptOptions, Render, Role, SharedString,
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
     component::{
-        ActiveTheme as _, Disableable as _, Icon, Theme, ThemeMode,
+        ActiveTheme as _, Disableable as _, Icon, Sizable as _, Theme, ThemeMode,
         button::{Button, ButtonVariants},
         input::{InputEvent, InputState},
         scroll::{ScrollableElement as _, ScrollbarMode},
@@ -28,7 +28,7 @@ use crate::{
     backend::Backend,
     sessions::Sessions,
     ui::{field, note_text, status_line, title},
-    update::Ready,
+    update::{State, Updates},
 };
 
 /// From Lucide (ISC), as are GPUI Kit's, which leave this one out.
@@ -182,7 +182,7 @@ impl MainWindow {
             Some(host) => Page::Host(host.connection.clone()),
             None => Page::Vault,
         };
-        cx.observe_global::<Ready>(|_, cx| cx.notify()).detach();
+        cx.observe_global::<Updates>(|_, cx| cx.notify()).detach();
         let sessions = cx.new(|cx| Sessions::new(backend.clone(), window, cx));
         let mut this = Self {
             backend,
@@ -581,7 +581,6 @@ impl MainWindow {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .children(self.update_offer(cx))
                     .child(
                         div()
                             .id("version")
@@ -590,27 +589,67 @@ impl MainWindow {
                             .text_xs()
                             .text_color(muted)
                             .child(concat!("Carryon ", env!("CARGO_PKG_VERSION"))),
-                    ),
+                    )
+                    .children(self.updates(cx)),
             )
     }
 
-    /// Restarts into a release that was downloaded, once there is one.
-    fn update_offer(&self, cx: &App) -> Option<impl IntoElement> {
-        let ready = cx.try_global::<Ready>()?;
-        let requests = ready.requests.clone();
-        // Interrupting a copy loses nothing, but it would start over.
-        let copying = self.sessions.read(cx).is_working();
-        Some(
-            div().flex().flex_col().child(
+    /// How this copy stands with releases. Looks for a newer one, or restarts
+    /// into it once it is downloaded.
+    fn updates(&self, cx: &App) -> Option<impl IntoElement> {
+        let Updates { state, requests } = cx.try_global::<Updates>()?;
+        let note = match state {
+            State::Unsupported => Some("This copy can't update itself"),
+            State::UpToDate => Some("Up to date"),
+            State::Failed => Some("Couldn't check for updates"),
+            State::Checking | State::Downloading(_) | State::Ready(_) => None,
+        };
+        let requests = requests.clone();
+        let ask = move |request| {
+            // Fails only once the app is quitting.
+            let _ = requests.unbounded_send(request);
+        };
+        let button = match state {
+            State::Unsupported => None,
+            State::Ready(version) => Some(
                 Button::new("restart-to-update")
                     .primary()
-                    .label(format!("Restart to update to {}", ready.version))
-                    .disabled(copying)
-                    .on_click(move |_, _, _| {
-                        // Fails only once the app is quitting.
-                        let _ = requests.unbounded_send(Request::Update);
-                    }),
+                    .label(format!("Restart to update to {version}"))
+                    // Interrupting a copy loses nothing, but it would start over.
+                    .disabled(self.sessions.read(cx).is_working())
+                    .on_click(move |_, _, _| ask(Request::Update)),
             ),
+            State::Checking | State::Downloading(_) | State::UpToDate | State::Failed => {
+                let (label, busy) = match state {
+                    State::Checking => ("Checking for updates…".into(), true),
+                    State::Downloading(version) => (format!("Downloading {version}…"), true),
+                    _ => ("Check for updates".into(), false),
+                };
+                Some(
+                    Button::new("check-for-updates")
+                        .small()
+                        .ghost()
+                        .label(label)
+                        .disabled(busy)
+                        .on_click(move |_, _, _| ask(Request::CheckForUpdates)),
+                )
+            }
+        };
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .children(note.map(|note| {
+                    div()
+                        .id("update-note")
+                        .test_support()
+                        .text_center()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(note)
+                }))
+                .children(button),
         )
     }
 
