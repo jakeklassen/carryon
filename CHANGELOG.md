@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.4](https://github.com/jakeklassen/carryon/compare/v0.1.3...v0.1.4) - 2026-12-29
+
+### Added
+
+- delete a session from a machine, and hide archived and empty ones
+- group sessions by project folder
+
 ## [0.1.3](https://github.com/jakeklassen/carryon/compare/v0.1.2...v0.1.3) - 2026-12-29
 
 ### Added

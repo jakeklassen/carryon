@@ -957,7 +957,7 @@ dependencies = [
 
 [[package]]
 name = "carryon"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "carryon-core",
  "carryon-helper",
@@ -975,7 +975,7 @@ dependencies = [
 
 [[package]]
 name = "carryon-core"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "rustix",
  "serde",
@@ -989,7 +989,7 @@ dependencies = [
 
 [[package]]
 name = "carryon-helper"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "carryon-core",
  "serde",
@@ -1000,7 +1000,7 @@ dependencies = [
 
 [[package]]
 name = "carryon-hosts"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "carryon-core",
  "carryon-helper",
