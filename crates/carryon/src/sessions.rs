@@ -19,7 +19,7 @@ use carryon_helper::{
 };
 use carryon_hosts::{Config, Connection, Host, SyncError, VaultPlace};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity, Hsla,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity, FontWeight, Hsla,
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, Role, ScrollStrategy,
     SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
     UniformListScrollHandle, Window,
@@ -99,7 +99,7 @@ struct Folder {
 const LATEST: usize = 5;
 
 /// How much further in sessions are when they are in folders.
-const INDENT: f32 = 28.;
+const INDENT: f32 = 56.;
 
 /// The room a checkbox takes, with the space after it.
 const CHECK: f32 = 28.;
@@ -1129,7 +1129,14 @@ impl Sessions {
                 .size_4()
                 .text_color(theme.warning),
             )
-            .child(div().flex_1().min_w_0().truncate().child(name))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(name),
+            )
             .child(div().flex_none().text_xs().text_color(muted).child(about))
             .into_any_element()
     }
@@ -1176,7 +1183,7 @@ impl Sessions {
         if let Some(why) = session.hidden() {
             details = format!("· {why} {details}");
         }
-        line.pl(self.left(12.))
+        line.pl_3()
             .id(SharedString::from(format!("session-{}", session.id)))
             .aria_label(format!("{name}: {about}"))
             .test_support()
@@ -1192,7 +1199,13 @@ impl Sessions {
                 },
                 cx,
             ))
-            .child(tool_icon(session.tool))
+            // The checkboxes stay in one column, and only the rest is indented.
+            .child(
+                div()
+                    .flex_none()
+                    .pl(self.left(0.))
+                    .child(tool_icon(session.tool)),
+            )
             .child(
                 div()
                     .flex_1()
