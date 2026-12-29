@@ -674,23 +674,32 @@ impl Sessions {
     fn progress(&self, doing: &str, cx: &Context<Self>) -> impl IntoElement {
         let (done, total) = self.copied.get();
         let known = total > 0;
-        let text = if known {
-            format!("{doing} {} of {}", size(done), size(total))
+        let amount = format!("{} of {}", size(done), size(total));
+        let label = if known {
+            format!("{doing} {amount}")
         } else {
             doing.to_string()
         };
         div()
             .id("copying")
-            .aria_label(text.clone())
+            .aria_label(label)
             .test_support()
             .flex_none()
-            .w(px(260.))
+            .w(px(300.))
             .flex()
             .flex_col()
             .gap_2()
             .text_xs()
             .text_color(cx.theme().muted_foreground)
-            .child(text)
+            // One line, as the row has no room for more.
+            .child(
+                div()
+                    .flex()
+                    .gap_3()
+                    .whitespace_nowrap()
+                    .child(div().flex_1().min_w_0().truncate().child(doing.to_string()))
+                    .when(known, |line| line.child(div().flex_none().child(amount))),
+            )
             .when(known, |column| {
                 column.child(Progress::new("copied").value(percent(done, total)))
             })
