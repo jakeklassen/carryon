@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.7](https://github.com/jakeklassen/carryon/compare/v0.1.6...v0.1.7) - 2026-12-29
+
+### Added
+
+- show which copy in a conflict is newest, and let an older one be set aside
+
+### Fixed
+
+- line up the checkboxes, and indent sessions under their folders
+
 ## [0.1.6](https://github.com/jakeklassen/carryon/compare/v0.1.5...v0.1.6) - 2026-12-29
 
 ### Added
