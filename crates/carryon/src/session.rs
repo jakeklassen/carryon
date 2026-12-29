@@ -30,8 +30,24 @@ pub(crate) fn tool_icon(tool: Tool) -> Icon {
 /// From Lucide (ISC).
 const TRASH_ICON: &[u8] = include_bytes!("../assets/trash.svg");
 
+const BRING_ICON: &[u8] = include_bytes!("../assets/monitor-down.svg");
+const SEND_ICON: &[u8] = include_bytes!("../assets/send.svg");
+const COMMAND_ICON: &[u8] = include_bytes!("../assets/square-terminal.svg");
+
 pub(crate) fn trash_icon() -> Icon {
     Icon::default().data(TRASH_ICON)
+}
+
+pub(crate) fn bring_icon() -> Icon {
+    Icon::default().data(BRING_ICON)
+}
+
+pub(crate) fn send_icon() -> Icon {
+    Icon::default().data(SEND_ICON)
+}
+
+pub(crate) fn command_icon() -> Icon {
+    Icon::default().data(COMMAND_ICON)
 }
 
 pub(crate) fn tool_name(tool: Tool) -> &'static str {
@@ -41,20 +57,14 @@ pub(crate) fn tool_name(tool: Tool) -> &'static str {
     }
 }
 
-/// Copies the command that continues `session`, if it is there to continue.
-pub(crate) fn copy_command(session: &Listed, windows: bool) -> Option<impl IntoElement + use<>> {
+/// The command that continues `session`, if it is there to continue.
+pub(crate) fn continue_command(session: &Listed, windows: bool) -> Option<String> {
     // Not until a conflict is settled: which copy it continues may change.
     if session.state == SessionState::Diverged {
         return None;
     }
-    let command = resume_command(session.tool, session.path.as_deref()?, &session.id, windows);
-    Some(
-        Clipboard::new(SharedString::from(format!("resume-{}", session.id)))
-            .with_size(Size::Medium)
-            .tooltip("Copy the command that continues this session in a terminal")
-            .accessibility_label("Copy command")
-            .value(command),
-    )
+    let path = session.path.as_deref()?;
+    Some(resume_command(session.tool, path, &session.id, windows))
 }
 
 /// Copies the command that deletes a session of Codex's, which also keeps

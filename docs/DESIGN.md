@@ -233,7 +233,8 @@ fragile, so WSL and SSH hosts need a small program, `~/.carryon/bin/carryon-help
 - **Sessions** (main view): every machine's sessions in one searchable list, one
   row each, latest work first, with where it is, its size and whether it is in
   the vault. **Send to** saves the newest copy to the vault, then brings it to
-  the chosen machine; **Continue here** does that for this one. A session
+  the chosen machine; **Continue here** does that for this one. **Save to
+  vault** saves the sessions that are picked, one after the other. A session
   continued in two places offers the choices that settle it. The machines are
   only a filter. (The first version showed one host at a time, which made moving
   a session a matter of switching hosts.)

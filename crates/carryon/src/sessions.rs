@@ -19,13 +19,14 @@ use carryon_helper::{
 };
 use carryon_hosts::{Config, Connection, Host, SyncError, VaultPlace};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Div, Entity, Hsla, InteractiveElement as _,
-    IntoElement, ParentElement as _, Pixels, Render, Role, ScrollStrategy, SharedString,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, UniformListScrollHandle,
-    Window,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity, Hsla,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, Role, ScrollStrategy,
+    SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
+    UniformListScrollHandle, Window,
     component::{
         ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
+        checkbox::Checkbox,
         input::{InputEvent, InputState},
         progress::Progress,
         scroll::ScrollableElement as _,
@@ -38,10 +39,10 @@ use gpui_kit::{
 
 use crate::{
     backend::Backend,
-    merged::{Merged, Newest, merge},
+    merged::{Key, Merged, Newest, merge},
     session::{
-        Action, ago, branch_warning, copy_codex_delete, copy_command, display_title, now, size,
-        tool_icon, tool_name, trash_icon, ways_to_settle,
+        Action, ago, branch_warning, bring_icon, command_icon, continue_command, copy_codex_delete,
+        display_title, now, send_icon, size, tool_icon, tool_name, trash_icon, ways_to_settle,
     },
     ui::{field, note_text, status_line, title},
 };
@@ -100,6 +101,12 @@ const LATEST: usize = 5;
 /// How much further in sessions are when they are in folders.
 const INDENT: f32 = 28.;
 
+/// The room a checkbox takes, with the space after it.
+const CHECK: f32 = 28.;
+
+/// How long a copied command's button shows that it was copied.
+const COPIED_FOR: Duration = Duration::from_secs(2);
+
 /// Tall enough for two lines and a button.
 const ROW: f32 = 52.;
 
@@ -128,6 +135,14 @@ struct Job {
     send_to: Option<Host>,
     target: Target,
     advice: String,
+}
+
+/// How far saving the picked sessions is.
+struct Saving {
+    at: usize,
+    of: usize,
+    /// Whether to stop after the current one.
+    stopping: bool,
 }
 
 pub(crate) struct Sessions {
@@ -162,6 +177,14 @@ pub(crate) struct Sessions {
     /// What is being done, and with which session. One at a time.
     working: Option<(SessionId, String)>,
     copied: Arc<Copied>,
+    /// The sessions picked to save. They stay picked while others are searched
+    /// for.
+    picked: HashSet<Key>,
+    /// Those of them that can be saved now.
+    chosen: Vec<Merged>,
+    saving: Option<Saving>,
+    /// The button whose command was just copied.
+    command_copied: Option<String>,
     /// How the last thing went, and whether it worked.
     outcome: Option<(String, bool)>,
 }
@@ -205,6 +228,10 @@ impl Sessions {
             scroll: UniformListScrollHandle::new(),
             working: None,
             copied: Arc::default(),
+            picked: HashSet::new(),
+            chosen: Vec::new(),
+            saving: None,
+            command_copied: None,
             outcome: None,
         }
     }
@@ -274,6 +301,12 @@ impl Sessions {
             merge(lists.filter_map(|(host, listing)| {
                 Some((&host.connection, listing.sessions.as_deref()?))
             }));
+        let picked = all.iter().filter(|session| {
+            session.is_unsaved()
+                && (self.show_hidden || session.hidden().is_none())
+                && self.picked.contains(&session.key())
+        });
+        self.chosen = picked.cloned().collect();
         let only = self.only.as_ref();
         self.hidden = 0;
         self.found = all
@@ -513,6 +546,133 @@ impl Sessions {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Picks these to save, or none of them if all are picked.
+    fn pick(&mut self, sessions: Vec<Key>, cx: &mut Context<Self>) {
+        if sessions.iter().all(|key| self.picked.contains(key)) {
+            for key in &sessions {
+                self.picked.remove(key);
+            }
+        } else {
+            self.picked.extend(sessions);
+        }
+        self.arrange(cx);
+    }
+
+    /// Saves the picked sessions one after the other. One that fails stays
+    /// picked, and doesn't stop the rest.
+    fn save_picked(&mut self, cx: &mut Context<Self>) {
+        let Some(vault) = self.vault.clone().filter(|_| self.working.is_none()) else {
+            return;
+        };
+        let jobs: Vec<_> = self
+            .chosen
+            .iter()
+            .filter_map(|session| {
+                let Newest::On(on) = session.newest() else {
+                    return None;
+                };
+                let target = Target {
+                    tool: session.tool,
+                    project: session.project.clone()?,
+                    session: session.id.clone(),
+                };
+                let host = self.host(&on)?.clone();
+                Some((session.key(), display_title(&session.latest), host, target))
+            })
+            .collect();
+        let Some((_, _, _, first)) = jobs.first() else {
+            return;
+        };
+        self.outcome = None;
+        self.working = Some((first.session.clone(), "Saving to the vault…".into()));
+        let of = jobs.len();
+        self.saving = Some(Saving {
+            at: 1,
+            of,
+            stopping: false,
+        });
+        self.copied = Arc::default();
+        let (backend, copied) = (self.backend.clone(), self.copied.clone());
+        Self::show_progress(cx);
+        cx.spawn(async move |this, cx| {
+            let mut saved = 0;
+            let mut problems = Vec::new();
+            for (at, (key, name, host, target)) in jobs.into_iter().enumerate() {
+                let going = this.update(cx, |this, cx| {
+                    let saving = this.saving.as_mut().filter(|saving| !saving.stopping)?;
+                    saving.at = at + 1;
+                    this.working = Some((target.session.clone(), "Saving to the vault…".into()));
+                    cx.notify();
+                    Some(())
+                });
+                if !matches!(going, Ok(Some(()))) {
+                    break;
+                }
+                copied.set(0, 0);
+                let place = place_name(&host.connection).to_string();
+                let tool = target.tool;
+                let pushing = cx.background_executor().spawn({
+                    let (backend, vault, copied) = (backend.clone(), vault.clone(), copied.clone());
+                    async move {
+                        backend.sync(&host, &vault, Task::Push(target), &|done, total| {
+                            copied.set(done, total);
+                        })
+                    }
+                });
+                match pushing.await {
+                    Ok(_) => {
+                        saved += 1;
+                        let _ = this.update(cx, |this, _| this.picked.remove(&key));
+                    }
+                    Err(e) => {
+                        let e = explain(&e, tool);
+                        problems.push(format!("Couldn't save “{name}” from {place}: {e}."));
+                    }
+                }
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.working = None;
+                this.saving = None;
+                this.outcome = Some(saved_outcome(saved, of, &problems));
+                this.refresh(cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Copies the command that continues a session, and shows that it did.
+    fn command_button(&self, id: String, command: String, cx: &mut Context<Self>) -> Button {
+        let copied = self.command_copied.as_ref() == Some(&id);
+        let (icon, tooltip) = if copied {
+            (Icon::new(IconName::Check), "Copied. Paste it in a terminal")
+        } else {
+            let tooltip = "Copy the command that continues this session in a terminal";
+            (command_icon(), tooltip)
+        };
+        Button::new(SharedString::from(id.clone()))
+            .icon(icon)
+            .ghost()
+            .tooltip(tooltip)
+            .accessibility_label("Copy command")
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(command.clone()));
+                this.command_copied = Some(id.clone());
+                let id = id.clone();
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(COPIED_FOR).await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this.command_copied.as_ref() == Some(&id) {
+                            this.command_copied = None;
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+                cx.notify();
+            }))
     }
 
     /// Draws again while something is copied, to move the bar.
@@ -783,7 +943,12 @@ impl Sessions {
             .border_color(cx.theme().border);
         match row {
             Row::Folder(at) => match self.folders.get(at) {
-                Some(folder) => Self::folder_row(line, folder, cx),
+                Some(folder) => {
+                    let before = self.folders[..at].iter().map(|f| f.sessions).sum();
+                    let sessions = self.found.iter().skip(before).take(folder.sessions);
+                    let unsaved = sessions.filter(|s| s.is_unsaved()).map(Merged::key);
+                    self.folder_row(line, folder, unsaved.collect(), cx)
+                }
                 None => line.into_any_element(),
             },
             Row::More(at) => match self.folders.get(at) {
@@ -814,10 +979,118 @@ impl Sessions {
         px(if self.by_folder { by + INDENT } else { by })
     }
 
-    fn folder_row(line: Div, folder: &Folder, cx: &mut Context<Self>) -> AnyElement {
+    /// Picks `sessions` to save. Takes the same room when there are none.
+    fn check(
+        &self,
+        id: String,
+        label: String,
+        sessions: Vec<Key>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if sessions.is_empty() {
+            return div().flex_none().size_4().into_any_element();
+        }
+        let picked = sessions.iter().filter(|key| self.picked.contains(key));
+        let picked = picked.count();
+        Checkbox::new(SharedString::from(id))
+            .flex_none()
+            .accessibility_label(label)
+            .checked(picked == sessions.len())
+            .indeterminate(picked > 0 && picked < sessions.len())
+            .disabled(self.working.is_some())
+            .on_change(cx.listener(move |this, _, _, cx| {
+                // Not a click on the folder too.
+                cx.stop_propagation();
+                this.pick(sessions.clone(), cx);
+            }))
+            .into_any_element()
+    }
+
+    /// The line above the sessions, to save those that are picked.
+    fn save_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (muted, success) = (theme.muted_foreground, theme.success);
+        let unsaved = self.found.iter().filter(|session| session.is_unsaved());
+        let unsaved: Vec<_> = unsaved.map(Merged::key).collect();
+        let count = unsaved.len();
+        let bar = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_3()
+            .h(px(ROW))
+            .pl_3()
+            .pr_5()
+            .text_sm()
+            .border_b_1()
+            .border_color(theme.border);
+        if let Some(saving) = &self.saving {
+            let text = format!("Saving {} of {}…", saving.at, saving.of);
+            return bar
+                .child(
+                    div()
+                        .id("saving")
+                        .test_support()
+                        .flex_1()
+                        .text_color(muted)
+                        .child(text),
+                )
+                .child(
+                    Button::new("stop-saving")
+                        .label(if saving.stopping {
+                            "Stopping…"
+                        } else {
+                            "Stop"
+                        })
+                        .disabled(saving.stopping)
+                        .tooltip("Finishes the current session, and leaves the rest")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(saving) = &mut this.saving {
+                                saving.stopping = true;
+                            }
+                            cx.notify();
+                        })),
+                );
+        }
+        let chosen = self.chosen.len();
+        let total = self.chosen.iter().map(|session| session.latest.size).sum();
+        let label = match chosen {
+            0 => "Save to vault".to_string(),
+            _ => format!("Save {chosen} to vault · {}", size(total)),
+        };
+        let all = if count == 0 {
+            div().text_color(success).child("Nothing here to save")
+        } else {
+            div().child(format!("Select all {count} unsaved"))
+        };
+        bar.child(self.check("pick-all".into(), "Select all unsaved".into(), unsaved, cx))
+            .child(all.flex_1())
+            .child(
+                Button::new("save-picked")
+                    .primary()
+                    .label(label)
+                    .disabled(chosen == 0 || self.working.is_some())
+                    .tooltip("Copies only what the vault doesn't have yet")
+                    .on_click(cx.listener(|this, _, _, cx| this.save_picked(cx))),
+            )
+    }
+
+    fn folder_row(
+        &self,
+        line: Div,
+        folder: &Folder,
+        unsaved: Vec<Key>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let name = folder.name();
+        let check = self.check(
+            format!("pick-folder-{name}"),
+            format!("Select the unsaved sessions in {name}"),
+            unsaved,
+            cx,
+        );
         let theme = cx.theme();
         let (muted, accent, ring) = (theme.muted_foreground, theme.sidebar_accent, theme.ring);
-        let name = folder.name();
         let count = match folder.sessions {
             1 => "1 session".to_string(),
             count => format!("{count} sessions"),
@@ -841,6 +1114,7 @@ impl Sessions {
                 }
                 this.arrange(cx);
             }))
+            .child(check)
             .child(
                 Icon::new(if folder.open {
                     IconName::ChevronDown
@@ -872,7 +1146,7 @@ impl Sessions {
         };
         let project = folder.project.clone();
         // In line with the titles above it.
-        line.pl(self.left(32.))
+        line.pl(self.left(32. + CHECK))
             .child(
                 Button::new(SharedString::from(format!("more-{}", folder.name())))
                     .label(label)
@@ -910,6 +1184,18 @@ impl Sessions {
             .id(SharedString::from(format!("session-{}", session.id)))
             .aria_label(format!("{name}: {about}"))
             .test_support()
+            .when(self.picked.contains(&session.key()), |row| {
+                row.bg(cx.theme().sidebar_accent)
+            })
+            .child(self.check(
+                format!("pick-{}", session.id),
+                format!("Select {name}"),
+                {
+                    let unsaved = session.is_unsaved().then(|| session.key());
+                    unsaved.into_iter().collect()
+                },
+                cx,
+            ))
             .child(tool_icon(session.tool))
             .child(
                 div()
@@ -1003,47 +1289,50 @@ impl Sessions {
         if session.project.is_none() {
             return div().flex_none().children(trash).into_any_element();
         }
-        let button = |name: &str, label: &str| {
-            Button::new(SharedString::from(format!("{name}-{id}")))
-                .label(label.to_string())
-                .disabled(busy)
-        };
-        let resume = session
+        let button =
+            |name: &str| Button::new(SharedString::from(format!("{name}-{id}"))).disabled(busy);
+        let command = session
             .copy_on(&here)
             .filter(|_| session.is_current_on(&here))
-            .and_then(|copy| copy_command(copy, cfg!(windows)));
+            .and_then(|copy| continue_command(copy, cfg!(windows)));
+        let bring = bring.then(|| {
+            let session = session.clone();
+            button("continue-here")
+                .icon(bring_icon())
+                .ghost()
+                .tooltip("Continue here: saves it if needed, and brings it to this machine")
+                .accessibility_label("Continue here")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.send(&session, Some(&Connection::ThisMachine), cx);
+                }))
+        });
+        let send = {
+            let id = id.clone();
+            let send = button("open")
+                .selected(open)
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle(&id, false, cx)));
+            if newest == Newest::Conflict {
+                // It needs the user, so it says so.
+                send.label("Settle…")
+            } else {
+                send.icon(send_icon())
+                    .ghost()
+                    .tooltip("Send to another machine…")
+                    .accessibility_label("Send to another machine…")
+            }
+        };
+        let copy = command.map(|command| self.command_button(format!("resume-{id}"), command, cx));
+        // Each has its own place, so that they line up from row to row.
+        let place = |button: Option<Button>| div().flex_none().size_8().children(button);
         div()
             .flex()
             .flex_none()
-            .gap_2()
-            .when(bring, |row| {
-                let session = session.clone();
-                row.child(
-                    button("continue-here", "Continue here")
-                        .tooltip("Saves it to the vault if needed, and brings it to this machine")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.send(&session, Some(&Connection::ThisMachine), cx);
-                        })),
-                )
-            })
-            .child({
-                let id = id.clone();
-                let label = if newest == Newest::Conflict {
-                    "Settle"
-                } else {
-                    "Send to"
-                };
-                button("open", label)
-                    .icon(if open {
-                        IconName::ChevronUp
-                    } else {
-                        IconName::ChevronDown
-                    })
-                    .selected(open)
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(&id, false, cx)))
-            })
-            .children(resume)
-            .children(trash)
+            .items_center()
+            .gap_1()
+            .child(place(bring))
+            .child(send)
+            .child(place(copy))
+            .child(place(trash))
             .into_any_element()
     }
 
@@ -1075,7 +1364,7 @@ impl Sessions {
         line.id(SharedString::from(format!("delete-row-{id}")))
             .aria_label(format!("{}: {text}", host.name()))
             .test_support()
-            .pl(self.left(40.))
+            .pl(self.left(40. + CHECK))
             .bg(cx.theme().sidebar)
             .child(
                 div()
@@ -1125,7 +1414,7 @@ impl Sessions {
         line.id(SharedString::from(format!("vault-{}", session.id)))
             .aria_label(format!("Vault: {text}"))
             .test_support()
-            .pl(self.left(40.))
+            .pl(self.left(40. + CHECK))
             .bg(cx.theme().sidebar)
             .child(div().w(px(130.)).flex_none().child("Vault"))
             .child(div().flex_1().text_xs().text_color(color).child(text))
@@ -1237,7 +1526,8 @@ impl Sessions {
         let windows = cfg!(windows) && *connection == Connection::ThisMachine;
         let resume = copy
             .filter(|_| current)
-            .and_then(|copy| copy_command(copy, windows));
+            .and_then(|copy| continue_command(copy, windows))
+            .map(|command| self.command_button(format!("resume-{id}"), command, cx));
         let label = if *connection == Connection::ThisMachine {
             "Continue here"
         } else {
@@ -1246,7 +1536,7 @@ impl Sessions {
         line.id(SharedString::from(format!("machine-{id}")))
             .aria_label(format!("{}: {text}", host.name()))
             .test_support()
-            .pl(self.left(40.))
+            .pl(self.left(40. + CHECK))
             .bg(cx.theme().sidebar)
             .child(
                 div()
@@ -1302,21 +1592,30 @@ impl Sessions {
             .rounded_lg()
             .border_1()
             .border_color(cx.theme().border)
+            .flex()
+            .flex_col()
+            .child(self.save_bar(cx))
             .child(
-                uniform_list(
-                    "sessions",
-                    self.rows.len(),
-                    cx.processor(|this, range: Range<usize>, _, cx| {
-                        let rows = this.rows.get(range).unwrap_or_default();
-                        rows.iter()
-                            .map(|row| this.row(*row, cx))
-                            .collect::<Vec<_>>()
-                    }),
-                )
-                .track_scroll(&self.scroll)
-                .size_full(),
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        uniform_list(
+                            "sessions",
+                            self.rows.len(),
+                            cx.processor(|this, range: Range<usize>, _, cx| {
+                                let rows = this.rows.get(range).unwrap_or_default();
+                                rows.iter()
+                                    .map(|row| this.row(*row, cx))
+                                    .collect::<Vec<_>>()
+                            }),
+                        )
+                        .track_scroll(&self.scroll)
+                        .size_full(),
+                    )
+                    .vertical_scrollbar(&self.scroll),
             )
-            .vertical_scrollbar(&self.scroll)
             .into_any_element()
     }
 }
@@ -1410,6 +1709,28 @@ fn whereabouts(session: &Merged, cx: &App) -> (String, &'static str, Hsla) {
         Newest::On(_) => ("not in the vault", theme.warning),
     };
     (places + separator, saved, color)
+}
+
+/// What to say once the picked sessions are saved, and whether all were.
+fn saved_outcome(saved: usize, of: usize, problems: &[String]) -> (String, bool) {
+    let sessions = if of == 1 {
+        "session is"
+    } else {
+        "sessions are"
+    };
+    let mut text = if saved == of {
+        format!("{saved} {sessions} saved in the vault.")
+    } else {
+        format!("{saved} of {of} {sessions} saved in the vault.")
+    };
+    // The rest are still picked.
+    if let Some(problem) = problems.first() {
+        text = format!("{text} {problem}");
+    }
+    if problems.len() > 1 {
+        text = format!("{text} {} more failed too.", problems.len() - 1);
+    }
+    (text, problems.is_empty())
 }
 
 #[allow(clippy::cast_precision_loss, reason = "it is for a small bar")]

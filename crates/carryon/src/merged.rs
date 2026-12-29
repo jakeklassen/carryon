@@ -22,6 +22,8 @@ pub(crate) struct Merged {
     pub in_vault: bool,
 }
 
+pub(crate) type Key = (Tool, SessionId, Option<ProjectKey>);
+
 /// Where the copy to continue is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Newest {
@@ -72,6 +74,16 @@ impl Merged {
                 .is_some_and(|copy| copy.state == SessionState::UpToDate),
             Newest::Conflict => false,
         }
+    }
+
+    /// Whether there is something to save, and no choice to make first.
+    pub(crate) fn is_unsaved(&self) -> bool {
+        self.project.is_some() && matches!(self.newest(), Newest::On(_))
+    }
+
+    /// What tells it apart from the others.
+    pub(crate) fn key(&self) -> Key {
+        (self.tool, self.id.clone(), self.project.clone())
     }
 
     /// Why it isn't shown until asked, if it isn't.

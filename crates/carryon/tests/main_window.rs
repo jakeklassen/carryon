@@ -60,6 +60,39 @@ fn report(outcome: Outcome, detail: &str) -> Report {
     }
 }
 
+impl MadeUp {
+    /// A machine with eight sessions. The second can't be saved.
+    fn busy(&self, task: Task) -> Result<Answer, SyncError> {
+        if let Task::Push(target) = &task {
+            if target.session.to_string().ends_with('1') {
+                return Err(SyncError::Failed("no space left".into()));
+            }
+            let mut done = self.done.lock().unwrap();
+            done.push(("busy".into(), task));
+            return Ok(Answer::Synced);
+        }
+        let done = self.done.lock().unwrap();
+        let saved = |id: &str| {
+            done.iter().any(
+                |(_, task)| matches!(task, Task::Push(target) if target.session.to_string() == id),
+            )
+        };
+        let id = |n| format!("0b5e3c0e-7a51-4a55-9d3b-0f6c1f3d2b0{n}");
+        let sessions = (0..8).map(|n| Listed {
+            modified: 8 - n,
+            ..listed(
+                &id(n),
+                if saved(&id(n)) {
+                    SessionState::UpToDate
+                } else {
+                    SessionState::OnlyHere
+                },
+            )
+        });
+        Ok(Answer::Sessions(sessions.collect()))
+    }
+}
+
 impl Backend for MadeUp {
     fn distros(&self) -> Vec<String> {
         vec!["Ubuntu".into()]
@@ -117,12 +150,7 @@ impl Backend for MadeUp {
             return Err(SyncError::NoHelper("gone".into()));
         }
         if on.name() == "busy" {
-            let id = |n| format!("0b5e3c0e-7a51-4a55-9d3b-0f6c1f3d2b0{n}");
-            let sessions = (0..8).map(|n| Listed {
-                modified: 8 - n,
-                ..listed(&id(n), SessionState::OnlyHere)
-            });
-            return Ok(Answer::Sessions(sessions.collect()));
+            return self.busy(task);
         }
         let mut done = self.done.lock().unwrap();
         // One session on `laptop`, which can go to `desk` but not to `bare`.
@@ -529,6 +557,49 @@ async fn a_full_folder_shows_only_the_latest_at_first(cx: &mut TestAppContext) {
     // What was searched for is never held back.
     opened.type_in(cx, "find-session", "fix");
     assert_eq!(shown(&opened, cx), 8);
+}
+
+#[gpui_kit::test]
+async fn picked_sessions_are_saved_and_one_that_fails_stays_picked(cx: &mut TestAppContext) {
+    let settings = r#"{
+        "hosts": [{"connection": {"type": "ssh", "destination": "busy"}, "code": "~/code"}],
+        "vault": {"host": {"type": "ssh", "destination": "busy"}, "path": "~/vault"}
+    }"#;
+    let opened = open(cx, Some(settings)).await;
+    let id = |n: u32| format!("0b5e3c0e-7a51-4a55-9d3b-0f6c1f3d2b0{n}");
+    let saved = |opened: &Opened| {
+        let done = opened.machines.done.lock().unwrap();
+        let ids = done.iter().map(|(_, task)| match task {
+            Task::Push(target) => target.session.to_string(),
+            other => panic!("{other:?}"),
+        });
+        ids.collect::<Vec<_>>()
+    };
+    // Nothing is picked until the user does.
+    opened.click(cx, "save-picked");
+    assert_eq!(saved(&opened).len(), 0);
+    opened.click_id(cx, format!("pick-{}", id(0)));
+    opened.click_id(cx, format!("pick-{}", id(1)));
+    opened.click(cx, "save-picked");
+    assert_eq!(saved(&opened), [id(0)]);
+    opened.act(cx, |window, _| {
+        assert!(window.try_find("outcome").is_some());
+        assert!(window.try_find("saving").is_none());
+        let there = |n| window.try_find(format!("pick-{}", id(n))).is_some();
+        assert!(!there(0), "there is nothing left to save");
+        assert!(there(1));
+    });
+    // The folder's takes those that aren't shown too, and doesn't close it.
+    opened.click(cx, "pick-folder-app");
+    opened.act(cx, |window, _| {
+        assert!(window.try_find(format!("session-{}", id(2))).is_some());
+    });
+    opened.click(cx, "save-picked");
+    assert_eq!(saved(&opened), [0, 2, 3, 4, 5, 6, 7].map(id));
+    // Only the one that failed is left, and it can be let go.
+    opened.click(cx, "pick-all");
+    opened.click(cx, "save-picked");
+    assert_eq!(saved(&opened).len(), 7);
 }
 
 #[gpui_kit::test]
